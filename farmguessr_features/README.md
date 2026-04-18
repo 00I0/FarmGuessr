@@ -1,0 +1,94 @@
+# FarmGuessr Geospatial Feature Pipeline
+
+This repository contains a Python-only data extraction pipeline for building harmonized geospatial features for farm-location modeling across Hungary, Austria, Croatia, Slovenia, and Slovakia.
+
+The pipeline does not train models, generate labels for Slovakia, score Slovakia, create negatives, rank features, or perform feature selection.
+
+## Inputs
+
+Expected local files:
+
+```text
+data/
+  herd_hungary.csv
+  herd_austria.csv
+  herd_croatia.csv
+  herd_slovenia.csv
+  farm_type.csv
+  herd_type.csv
+```
+
+The herd CSVs are read at farm level using `farm ID`, `farm type`, `herd size`, `herd long`, and `herd lat`. `farm_type.csv` is joined to add `farm_type_name`. Coordinates are preserved as WGS84 lon/lat and projected to EPSG:3035 as `x_3035` and `y_3035`.
+
+## Setup
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+OSM `.osm.pbf` extraction uses GeoPandas through GDAL/pyogrio. If installation fails, install GDAL/GEOS/PROJ using your system package manager and rerun the `pip install`.
+
+## Running
+
+```bash
+python -m farmguessr_features.pipeline
+```
+
+Useful options:
+
+```bash
+python -m farmguessr_features.pipeline --grid-resolution-m 500
+python -m farmguessr_features.pipeline --radii-m 250 500 1000 3000 5000
+python -m farmguessr_features.pipeline --number-of-threads 10
+python -m farmguessr_features.pipeline --chunk-size 10000
+python -m farmguessr_features.pipeline --skip-landcover
+python -m farmguessr_features.pipeline --skip-osm
+python -m farmguessr_features.pipeline --include-soils
+```
+
+`NUMBER_OF_THREADS` defaults to `10` in `farmguessr_features/pipeline.py` and is exposed as `--number-of-threads`. Threads are used for download fan-out and per-row spatial loops; completed feature chunks are streamed to Parquet immediately to keep memory bounded.
+
+Outputs are written to:
+
+```text
+outputs/farm_training_features.parquet
+outputs/slovakia_candidate_features.parquet
+outputs/feature_pipeline_metadata.json
+```
+
+GeoParquet is used so the `geometry` column is preserved with CRS metadata.
+
+## Downloaded Reference Layers
+
+The pipeline downloads and caches reference layers automatically:
+
+- GISCO NUTS level 0, 2, and 3 boundaries in EPSG:3035
+- GISCO LAU boundaries in EPSG:3035
+- Eurostat 2021 census population grid in EPSG:3035
+- Copernicus DEM GLO-30 COG tiles from the public AWS bucket, mosaicked and reprojected to EPSG:3035
+- Geofabrik OSM country extracts for roads, settlement/built-up, and hydrology features
+- SoilGrids rasters from ISRIC when `--include-soils` is used
+
+CORINE Land Cover 2018 is read from the manually downloaded 100 m raster package by default:
+
+```text
+data/u2018_clc2018_v2020_20u1_raster100m/DATA/U2018_CLC2018_V2020_20u1.tif
+```
+
+That raster is EPSG:3035 and covers Hungary, Austria, Croatia, Slovenia, and Slovakia. The pipeline reads the sidecar VAT DBF to map raster category values to standard `CODE_18` classes such as `111`, `211`, and `311`.
+
+To override the local path:
+
+```bash
+python -m farmguessr_features.pipeline --local-clc2018-path /path/to/U2018_CLC2018_V2020_20u1.tif
+```
+
+If the local raster is absent, `CLC2018_URL` may point to a ZIP or GeoTIFF containing the official CLC 2018 100 m raster:
+
+```bash
+export CLC2018_URL="https://..."
+```
+
+No other local geographic layers are assumed; downloaded/cached files are created under `cache/`.
