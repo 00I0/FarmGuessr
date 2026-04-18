@@ -159,8 +159,8 @@ class FarmGuessrMLP(nn.Module):
         *,
         input_dim: int,
         num_herd_types: int,
-        hidden_dims: tuple[int, ...] = (256, 128),
-        dropout: float = 0.10,
+        hidden_dims: tuple[int, ...] = (1024, 512, 512, 256, 128),
+        dropout: float = 0.20,
     ) -> None:
         super().__init__()
         if input_dim <= 0:
@@ -170,11 +170,13 @@ class FarmGuessrMLP(nn.Module):
 
         layers: list[nn.Module] = []
         last_dim = input_dim
+
         for hidden_dim in hidden_dims:
             if hidden_dim <= 0:
                 raise ValueError(f"hidden_dims must be positive, got {hidden_dims}")
             layers.append(nn.Linear(last_dim, hidden_dim))
-            layers.append(nn.ReLU())
+            layers.append(nn.LayerNorm(hidden_dim))
+            layers.append(nn.Mish())
             if dropout > 0:
                 layers.append(nn.Dropout(float(dropout)))
             last_dim = hidden_dim
@@ -188,6 +190,7 @@ class FarmGuessrMLP(nn.Module):
         """Return all three heads for feature tensor ``[batch, input_dim]``."""
 
         trunk = self.trunk(features)
+        
         return {
             "presence_logits": self.presence_head(trunk).squeeze(-1),
             "herd_size_pred": self.herd_size_head(trunk).squeeze(-1),
@@ -215,6 +218,7 @@ class TorchMLPBaseline:
     log_training_info: bool = field(init=False)
     device_: torch.device = field(default_factory=select_torch_device, init=False)
     network_: FarmGuessrMLP | None = field(default=None, init=False)
+    presence_criterion_: nn.Module | None = field(default=None, init=False)
     feature_columns_: tuple[str, ...] = field(default_factory=tuple, init=False)
     feature_mean_: np.ndarray | None = field(default=None, init=False)
     feature_scale_: np.ndarray | None = field(default=None, init=False)
@@ -225,12 +229,12 @@ class TorchMLPBaseline:
     def __post_init__(self) -> None:
         self.config = dict(self.config or {})
         self.random_seed = int(self.config.get("random_seed", 42))
-        self.hidden_dims = tuple(int(value) for value in self.config.get("hidden_dims", (256, 128)))
-        self.dropout = float(self.config.get("dropout", 0.10))
+        self.hidden_dims = tuple(int(value) for value in self.config.get("hidden_dims", (1024, 512, 256, 128)))
+        self.dropout = float(self.config.get("dropout", 0.20))
         self.epochs = int(self.config.get("epochs", 8))
         self.batch_size = int(self.config.get("batch_size", 16384))
         self.learning_rate = float(self.config.get("learning_rate", 1e-3))
-        self.weight_decay = float(self.config.get("weight_decay", 1e-4))
+        self.weight_decay = float(self.config.get("weight_decay", 1e-2))
         self.gradient_clip_norm = float(self.config.get("gradient_clip_norm", 5.0))
         self.herd_size_loss_weight = float(self.config.get("herd_size_loss_weight", 1.0))
         self.herd_type_loss_weight = float(self.config.get("herd_type_loss_weight", 1.0))
@@ -273,20 +277,25 @@ class TorchMLPBaseline:
         y_type_codes = self._encode_herd_types(y_type)
         y_size_log = np.log1p(y_size.to_numpy(dtype=np.float32))
 
+        negative_count = len(y_present) - positive_count
+        pos_weight_val = min(3.0, float(negative_count) / max(1.0, float(positive_count)))
+        self.presence_criterion_ = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight_val], device=self.device_))
+
         if self.log_training_info:
             LOGGER.info(
                 (
                     "Fold %s Torch MLP fit: rows=%s positives=%s features=%s "
-                    "herd_type_classes=%s device=%s epochs=%s batch_size=%s"
+                    "herd_type_classes=%s device=%s epochs=%s batch_size=%s soft_pos_weight=%.2f"
                 ),
                 context.fold_id,
-                len(features),
+                len(X),
                 positive_count,
-                features.shape[1],
+                X.shape[1],
                 len(self.type_classes_),
                 self.device_,
                 self.epochs,
                 self.batch_size,
+                pos_weight_val,
             )
 
         self.network_ = FarmGuessrMLP(
@@ -337,6 +346,7 @@ class TorchMLPBaseline:
                     },
                     herd_size_loss_weight=self.herd_size_loss_weight,
                     herd_type_loss_weight=self.herd_type_loss_weight,
+                    presence_criterion=self.presence_criterion_,
                 )
                 if not torch.isfinite(losses.total_loss):
                     LOGGER.warning(

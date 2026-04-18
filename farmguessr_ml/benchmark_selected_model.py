@@ -162,6 +162,7 @@ def build_benchmark_argv(args: argparse.Namespace, benchmark_args: list[str]) ->
         "--git-label",
         git_label,
     ]
+    # print(argv)
     if model_config is not None:
         argv.extend(["--model-config", str(model_config.expanduser())])
     argv.extend(benchmark_args)

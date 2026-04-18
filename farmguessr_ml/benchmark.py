@@ -84,6 +84,7 @@ class BenchmarkConfig:
     git_label: str | None = None
     require_clean_git: bool = False
     dry_run: bool = False
+    no_save: bool = False
 
 
 @dataclass
@@ -257,7 +258,8 @@ def default_fold_assignment_path(config: BenchmarkConfig) -> Path:
 def get_or_create_fold_assignments(df: pd.DataFrame, config: BenchmarkConfig) -> pd.DataFrame:
     """Load existing fold assignments or create deterministic new ones."""
 
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    if not config.no_save:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
     fold_path = default_fold_assignment_path(config)
     current_group_summary = build_group_summary(df, config.group_column)
     if fold_path.exists():
@@ -273,8 +275,11 @@ def get_or_create_fold_assignments(df: pd.DataFrame, config: BenchmarkConfig) ->
     n_patches = config.n_folds * config.patches_per_fold
     patched = assign_groups_to_balanced_patches(current_group_summary, n_patches=n_patches, seed=config.fold_seed)
     folds = assign_patches_to_folds(patched, n_folds=config.n_folds)
-    folds.to_csv(fold_path, index=False)
-    LOGGER.info("Wrote fold assignments: %s", fold_path)
+    if not config.no_save:
+        folds.to_csv(fold_path, index=False)
+        LOGGER.info("Wrote fold assignments: %s", fold_path)
+    else:
+        LOGGER.info("Generated fold assignments (not saved due to --no-save)")
     return folds
 
 
@@ -831,7 +836,8 @@ def summarize_metric_table(metrics: pd.DataFrame) -> pd.DataFrame:
 def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     """Run fold generation and, when requested, model benchmark evaluation."""
 
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    if not config.no_save:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
     project_git = collect_git_metadata(
         PROJECT_ROOT,
         require_clean=config.require_clean_git,
@@ -842,7 +848,8 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     folds = get_or_create_fold_assignments(df, config)
     fold_summary = summarize_folds(folds)
     fold_summary_path = config.output_dir / f"{config.experiment_name}_fold_summary.csv"
-    fold_summary.to_csv(fold_summary_path, index=False)
+    if not config.no_save:
+        fold_summary.to_csv(fold_summary_path, index=False)
     LOGGER.info("Fold summary:\n%s", fold_summary.to_string(index=False))
 
     if config.dry_run:
@@ -873,7 +880,8 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
     fold_metrics: list[dict[str, float]] = []
     experiment_dir = config.output_dir / config.experiment_name
-    experiment_dir.mkdir(parents=True, exist_ok=True)
+    if not config.no_save:
+        experiment_dir.mkdir(parents=True, exist_ok=True)
 
     for fold_id in range(config.n_folds):
         LOGGER.info("Starting fold %s/%s from scratch", fold_id + 1, config.n_folds)
@@ -936,11 +944,17 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
         )
 
     metrics_df = pd.DataFrame(fold_metrics)
+    metric_summary = summarize_metric_table(metrics_df)
+
+    if config.no_save:
+        print("\nAll-Fold Aggregate Scores:")
+        print(metric_summary.to_string(index=False))
+        return {"mode": "no_save", "metrics_summary": metric_summary.to_dict(orient="records")}
+
     metrics_path = experiment_dir / "fold_metrics.csv"
     summary_path = experiment_dir / "metric_summary.csv"
     metadata_path = experiment_dir / "benchmark_metadata.json"
     metrics_df.to_csv(metrics_path, index=False)
-    metric_summary = summarize_metric_table(metrics_df)
     metric_summary.to_csv(summary_path, index=False)
 
     metadata = {
@@ -1010,6 +1024,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Fail if the project or model source git repository has uncommitted changes.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Create/reuse folds and print summaries without training.")
+    parser.add_argument("--no-save", action="store_true", help="Do not save anything to files, just print aggregate scores.")
     return parser.parse_args(argv)
 
 
@@ -1040,6 +1055,7 @@ def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
         git_label=args.git_label,
         require_clean_git=args.require_clean_git,
         dry_run=args.dry_run,
+        no_save=args.no_save,
     )
 
 
