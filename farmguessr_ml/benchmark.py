@@ -15,10 +15,12 @@ It intentionally contains no concrete model implementation.
 from __future__ import annotations
 
 import argparse
+import inspect
 import importlib
 import json
 import logging
 import math
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -70,6 +72,8 @@ class BenchmarkConfig:
     fold_assignment_path: Path | None = None
     model_factory: str | None = None
     model_config_path: Path | None = None
+    git_label: str | None = None
+    require_clean_git: bool = False
     dry_run: bool = False
 
 
@@ -395,15 +399,22 @@ def load_model_config(path: Path | None) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def parse_model_factory_spec(factory_spec: str) -> tuple[str, str]:
+    """Parse ``module`` or ``module:function`` model factory specs."""
+
+    if ":" in factory_spec:
+        module_name, function_name = factory_spec.split(":", 1)
+    else:
+        module_name, function_name = factory_spec, "create_model"
+    return module_name, function_name
+
+
 def load_model_factory(factory_spec: str | None) -> Callable[[dict[str, Any]], Any] | None:
     """Load a model factory from ``module`` or ``module:function``."""
 
     if not factory_spec:
         return None
-    if ":" in factory_spec:
-        module_name, function_name = factory_spec.split(":", 1)
-    else:
-        module_name, function_name = factory_spec, "create_model"
+    module_name, function_name = parse_model_factory_spec(factory_spec)
     module = importlib.import_module(module_name)
     factory = getattr(module, function_name)
     if not callable(factory):
@@ -411,8 +422,87 @@ def load_model_factory(factory_spec: str | None) -> Callable[[dict[str, Any]], A
     return factory
 
 
+def resolve_model_source_path(factory_spec: str | None) -> Path | None:
+    """Resolve the source file for a configured model factory."""
+
+    if not factory_spec:
+        return None
+    module_name, function_name = parse_model_factory_spec(factory_spec)
+    module = importlib.import_module(module_name)
+    factory = getattr(module, function_name)
+    source = inspect.getsourcefile(factory) or getattr(module, "__file__", None)
+    return Path(source).resolve() if source else None
+
+
+def run_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run a git command at or below ``path``."""
+
+    workdir = path if path.is_dir() else path.parent
+    return subprocess.run(
+        ["git", "-C", str(workdir), *args],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def collect_git_metadata(path: Path, *, require_clean: bool, label: str) -> dict[str, Any]:
+    """Collect git metadata for a path when it belongs to a git repository."""
+
+    resolved = path.resolve()
+    root_proc = run_git(resolved, ["rev-parse", "--show-toplevel"])
+    if root_proc.returncode != 0:
+        if require_clean:
+            raise RuntimeError(f"{label} path is not inside a git repository: {resolved}")
+        return {
+            "available": False,
+            "label": label,
+            "path": str(resolved),
+            "reason": root_proc.stderr.strip() or "not a git repository",
+        }
+
+    repo_root = Path(root_proc.stdout.strip()).resolve()
+
+    def git_value(args: list[str]) -> str | None:
+        proc = run_git(repo_root, args)
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip()
+
+    status = git_value(["status", "--porcelain"]) or ""
+    branch = git_value(["rev-parse", "--abbrev-ref", "HEAD"])
+    commit = git_value(["rev-parse", "HEAD"])
+    short_commit = git_value(["rev-parse", "--short", "HEAD"])
+    remote = git_value(["config", "--get", "remote.origin.url"])
+    tracked_diff_names = git_value(["diff", "--name-only"]) or ""
+    staged_diff_names = git_value(["diff", "--cached", "--name-only"]) or ""
+    dirty = bool(status)
+    if require_clean and dirty:
+        changed = [line for line in status.splitlines()[:20]]
+        raise RuntimeError(
+            f"{label} git repository has uncommitted changes: {repo_root}. "
+            f"Examples: {changed}. Commit/stash changes or rerun without --require-clean-git."
+        )
+
+    return {
+        "available": True,
+        "label": label,
+        "path": str(resolved),
+        "repo_root": str(repo_root),
+        "branch": branch,
+        "commit": commit,
+        "short_commit": short_commit,
+        "remote_origin_url": remote,
+        "dirty": dirty,
+        "status_porcelain": status.splitlines(),
+        "tracked_modified_files": tracked_diff_names.splitlines(),
+        "staged_modified_files": staged_diff_names.splitlines(),
+    }
+
+
 def normalize_prediction_bundle(predictions: PredictionBundle | dict[str, Any], index: pd.Index) -> PredictionBundle:
-    """Normalize model predictions to a PredictionBundle."""
+    """Normalize and validate the required three-component prediction bundle."""
 
     if isinstance(predictions, dict):
         predictions = PredictionBundle(**predictions)
@@ -420,17 +510,21 @@ def normalize_prediction_bundle(predictions: PredictionBundle | dict[str, Any], 
     if len(location_score) != len(index):
         raise ValueError("location_score length does not match validation rows")
 
-    herd_type_label = None
-    if predictions.herd_type_label is not None:
-        herd_type_label = pd.Series(predictions.herd_type_label, index=index, dtype="string")
-        if len(herd_type_label) != len(index):
-            raise ValueError("herd_type_label length does not match validation rows")
+    if predictions.herd_type_label is None:
+        raise ValueError("Model predictions must include herd_type_label for every validation row")
+    herd_type_label = pd.Series(predictions.herd_type_label, index=index, dtype="string")
+    if len(herd_type_label) != len(index):
+        raise ValueError("herd_type_label length does not match validation rows")
+    if herd_type_label.isna().any():
+        raise ValueError("herd_type_label predictions contain missing values")
 
-    herd_size = None
-    if predictions.herd_size is not None:
-        herd_size = pd.Series(predictions.herd_size, index=index, dtype=float).clip(lower=0)
-        if len(herd_size) != len(index):
-            raise ValueError("herd_size length does not match validation rows")
+    if predictions.herd_size is None:
+        raise ValueError("Model predictions must include herd_size for every validation row")
+    herd_size = pd.Series(predictions.herd_size, index=index, dtype=float).clip(lower=0)
+    if len(herd_size) != len(index):
+        raise ValueError("herd_size length does not match validation rows")
+    if herd_size.isna().any():
+        raise ValueError("herd_size predictions contain missing values")
 
     herd_type_proba = predictions.herd_type_proba
     if herd_type_proba is not None:
@@ -676,6 +770,11 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     """Run fold generation and, when requested, model benchmark evaluation."""
 
     config.output_dir.mkdir(parents=True, exist_ok=True)
+    project_git = collect_git_metadata(
+        PROJECT_ROOT,
+        require_clean=config.require_clean_git,
+        label="project",
+    )
     df = load_training_table(config.training_table)
     features = feature_columns(df, config.group_column)
     folds = get_or_create_fold_assignments(df, config)
@@ -692,11 +791,22 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
             "feature_count": len(features),
             "excluded_from_features": sorted(set(FORBIDDEN_FEATURE_COLUMNS) | {config.group_column}),
             "topology_provided_to_models": bool(config.provide_topology),
+            "git": {
+                "label": config.git_label,
+                "project": project_git,
+                "model": None,
+            },
         }
 
     factory = load_model_factory(config.model_factory)
     if factory is None:
         raise ValueError("No model factory supplied. Use --model-factory module[:function] or --dry-run.")
+    model_source_path = resolve_model_source_path(config.model_factory)
+    model_git = (
+        collect_git_metadata(model_source_path, require_clean=config.require_clean_git, label="model")
+        if model_source_path is not None
+        else None
+    )
     model_config = load_model_config(config.model_config_path)
 
     fold_metrics: list[dict[str, float]] = []
@@ -780,6 +890,12 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
         "feature_columns": features,
         "excluded_from_features": sorted(set(FORBIDDEN_FEATURE_COLUMNS) | {config.group_column}),
         "topology_provided": bool(config.provide_topology),
+        "git": {
+            "label": config.git_label,
+            "project": project_git,
+            "model": model_git,
+        },
+        "model_config": model_config,
         "fold_assignments": str(default_fold_assignment_path(config)),
         "fold_summary": str(fold_summary_path),
         "metrics": str(metrics_path),
@@ -820,6 +936,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fold-assignment-path", type=Path, default=None)
     parser.add_argument("--model-factory", default=None, help="Model factory as module or module:function.")
     parser.add_argument("--model-config", type=Path, default=None)
+    parser.add_argument("--git-label", default=None, help="Optional human-readable git tag/branch/experiment label.")
+    parser.add_argument(
+        "--require-clean-git",
+        action="store_true",
+        help="Fail if the project or model source git repository has uncommitted changes.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Create/reuse folds and print summaries without training.")
     return parser.parse_args(argv)
 
@@ -843,6 +965,8 @@ def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
         fold_assignment_path=args.fold_assignment_path.expanduser() if args.fold_assignment_path else None,
         model_factory=args.model_factory,
         model_config_path=args.model_config.expanduser() if args.model_config else None,
+        git_label=args.git_label,
+        require_clean_git=args.require_clean_git,
         dry_run=args.dry_run,
     )
 

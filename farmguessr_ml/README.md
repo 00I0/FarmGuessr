@@ -14,6 +14,7 @@ The framework is responsible for:
 - calling model code through a strict interface
 - evaluating the three required prediction tasks
 - writing fold metrics, summaries, and metadata
+- recording git revision metadata for reproducible experiments
 
 The current entrypoint is:
 
@@ -212,6 +213,68 @@ If the module exposes `create_model`, this shorter form is also valid:
 .venv/bin/python -m farmguessr_ml.benchmark \
   --model-factory farmguessr_models.my_model_v1
 ```
+
+## Git Versioning Support
+
+The benchmark records git metadata in every run's `benchmark_metadata.json`.
+
+It captures metadata for:
+
+- the FarmGuessr project repository
+- the model source file repository, when a model factory is supplied
+
+Captured fields include:
+
+- repository root
+- branch
+- full commit SHA
+- short commit SHA
+- `remote.origin.url`, if configured
+- dirty/clean status
+- `git status --porcelain` lines
+- tracked modified files
+- staged modified files
+
+This means model files can live either in this repository or in a separate git
+repository. The benchmark resolves the model factory source file and records the
+git state for that file's repository independently.
+
+Example:
+
+```bash
+.venv/bin/python -m farmguessr_ml.benchmark \
+  --experiment-name lightgbm_v1 \
+  --git-label lightgbm-baseline-before-tuning \
+  --model-factory farmguessr_models.lightgbm_v1:create_model
+```
+
+The optional `--git-label` is a human-readable label stored in metadata. It can
+be a branch name, tag name, experiment note, or any other string.
+
+For stricter reproducibility, require a clean git checkout:
+
+```bash
+.venv/bin/python -m farmguessr_ml.benchmark \
+  --experiment-name lightgbm_v1 \
+  --require-clean-git \
+  --model-factory farmguessr_models.lightgbm_v1:create_model
+```
+
+With `--require-clean-git`, the benchmark fails if the project repository or the
+model source repository has uncommitted changes. This is useful for final
+benchmark runs. During active development, omit this flag so exploratory runs
+can still be recorded with `dirty: true`.
+
+Recommended workflow:
+
+1. Develop model changes in a model file such as `farmguessr_models/lightgbm_v1.py`.
+2. Commit the model version.
+3. Run the benchmark with `--require-clean-git`.
+4. Use the generated `benchmark_metadata.json` to recover the exact code
+   revision for the run.
+
+The fold assignment file is also recorded in metadata, so a result is tied to
+both a code revision and a deterministic CV split.
 
 ### `TargetBundle`
 
