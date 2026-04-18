@@ -208,11 +208,19 @@ class TorchMLPBaseline:
     dropout: float = field(init=False)
     epochs: int = field(init=False)
     batch_size: int = field(init=False)
+    optimizer_name: str = field(init=False)
+    scheduler_name: str = field(init=False)
     learning_rate: float = field(init=False)
     weight_decay: float = field(init=False)
+    onecycle_div_factor: float = field(init=False)
+    onecycle_final_div_factor: float = field(init=False)
+    onecycle_pct_start: float = field(init=False)
+    onecycle_cycle_momentum: bool = field(init=False)
+    cosine_eta_min: float = field(init=False)
     gradient_clip_norm: float = field(init=False)
     herd_size_loss_weight: float = field(init=False)
     herd_type_loss_weight: float = field(init=False)
+    presence_pos_weight_cap: float = field(init=False)
     prediction_chunk_rows: int = field(init=False)
     num_workers: int = field(init=False)
     log_training_info: bool = field(init=False)
@@ -233,11 +241,19 @@ class TorchMLPBaseline:
         self.dropout = float(self.config.get("dropout", 0.20))
         self.epochs = int(self.config.get("epochs", 8))
         self.batch_size = int(self.config.get("batch_size", 16384))
+        self.optimizer_name = str(self.config.get("optimizer", "adamw")).lower()
+        self.scheduler_name = str(self.config.get("scheduler", "cosine")).lower()
         self.learning_rate = float(self.config.get("learning_rate", 1e-3))
-        self.weight_decay = float(self.config.get("weight_decay", 1e-2))
+        self.weight_decay = float(self.config.get("weight_decay", 5e-3))
+        self.onecycle_div_factor = float(self.config.get("onecycle_div_factor", 10.0))
+        self.onecycle_final_div_factor = float(self.config.get("onecycle_final_div_factor", 100.0))
+        self.onecycle_pct_start = float(self.config.get("onecycle_pct_start", 0.25))
+        self.onecycle_cycle_momentum = bool(self.config.get("onecycle_cycle_momentum", False))
+        self.cosine_eta_min = float(self.config.get("cosine_eta_min", self.learning_rate * 0.01))
         self.gradient_clip_norm = float(self.config.get("gradient_clip_norm", 5.0))
         self.herd_size_loss_weight = float(self.config.get("herd_size_loss_weight", 1.0))
         self.herd_type_loss_weight = float(self.config.get("herd_type_loss_weight", 1.0))
+        self.presence_pos_weight_cap = float(self.config.get("presence_pos_weight_cap", 3.0))
         self.prediction_chunk_rows = int(self.config.get("prediction_chunk_rows", 50_000))
         self.num_workers = int(self.config.get("num_workers", 13))
         self.log_training_info = bool(self.config.get("log_training_info", True))
@@ -278,14 +294,18 @@ class TorchMLPBaseline:
         y_size_log = np.log1p(y_size.to_numpy(dtype=np.float32))
 
         negative_count = len(y_present) - positive_count
-        pos_weight_val = min(3.0, float(negative_count) / max(1.0, float(positive_count)))
+        pos_weight_val = min(
+            self.presence_pos_weight_cap,
+            float(negative_count) / max(1.0, float(positive_count)),
+        )
         self.presence_criterion_ = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight_val], device=self.device_))
 
         if self.log_training_info:
             LOGGER.info(
                 (
                     "Fold %s Torch MLP fit: rows=%s positives=%s features=%s "
-                    "herd_type_classes=%s device=%s epochs=%s batch_size=%s soft_pos_weight=%.2f"
+                    "herd_type_classes=%s device=%s epochs=%s batch_size=%s "
+                    "optimizer=%s scheduler=%s lr=%.2g soft_pos_weight=%.2f"
                 ),
                 context.fold_id,
                 len(X),
@@ -295,6 +315,9 @@ class TorchMLPBaseline:
                 self.device_,
                 self.epochs,
                 self.batch_size,
+                self.optimizer_name,
+                self.scheduler_name,
+                self.learning_rate,
                 pos_weight_val,
             )
 
@@ -322,11 +345,8 @@ class TorchMLPBaseline:
             pin_memory=self.device_.type == "cuda",
         )
 
-        optimizer = torch.optim.AdamW(
-            self.network_.parameters(),
-            lr=self.learning_rate,
-            weight_decay=self.weight_decay,
-        )
+        optimizer = self._make_optimizer()
+        scheduler = self._make_scheduler(optimizer, total_steps=max(1, len(loader) * max(1, self.epochs)))
         self.network_.train()
         for _ in range(max(1, self.epochs)):
             for batch_features, batch_present, batch_size_log, batch_type in loader:
@@ -367,6 +387,8 @@ class TorchMLPBaseline:
                         optimizer.zero_grad(set_to_none=True)
                         continue
                 optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
         return self
 
     def predict(self, features: pd.DataFrame, context: FoldContext) -> PredictionBundle:
@@ -463,6 +485,45 @@ class TorchMLPBaseline:
             proba[bad_rows.reshape(-1), :] = 1.0 / max(1, len(self.type_classes_))
             row_sums = proba.sum(axis=1, keepdims=True)
         return (proba / row_sums).astype(np.float32, copy=False)
+
+    def _make_optimizer(self) -> torch.optim.Optimizer:
+        if self.network_ is None:
+            raise RuntimeError("Network is not initialized")
+        params = self.network_.parameters()
+        if self.optimizer_name == "adamw":
+            return torch.optim.AdamW(params, lr=self.learning_rate, weight_decay=self.weight_decay)
+        if self.optimizer_name == "adam":
+            return torch.optim.Adam(params, lr=self.learning_rate, weight_decay=self.weight_decay)
+        if self.optimizer_name == "radam":
+            return torch.optim.RAdam(params, lr=self.learning_rate, weight_decay=self.weight_decay)
+        raise ValueError(f"Unsupported optimizer {self.optimizer_name!r}")
+
+    def _make_scheduler(
+        self,
+        optimizer: torch.optim.Optimizer,
+        *,
+        total_steps: int,
+    ) -> torch.optim.lr_scheduler.LRScheduler | None:
+        if self.scheduler_name in {"", "none", "constant"}:
+            return None
+        if self.scheduler_name == "onecycle":
+            return torch.optim.lr_scheduler.OneCycleLR(
+                optimizer,
+                max_lr=self.learning_rate,
+                total_steps=total_steps,
+                pct_start=self.onecycle_pct_start,
+                anneal_strategy="cos",
+                cycle_momentum=self.onecycle_cycle_momentum,
+                div_factor=self.onecycle_div_factor,
+                final_div_factor=self.onecycle_final_div_factor,
+            )
+        if self.scheduler_name == "cosine":
+            return torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=total_steps,
+                eta_min=self.cosine_eta_min,
+            )
+        raise ValueError(f"Unsupported scheduler {self.scheduler_name!r}")
 
     def _encode_herd_types(self, y_type: pd.Series) -> np.ndarray:
         label_to_code = {label: code for code, label in enumerate(self.type_classes_)}
