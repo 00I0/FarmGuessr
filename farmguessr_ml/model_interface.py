@@ -161,13 +161,12 @@ class PredictionBundle:
     Required:
         ``location_score``: continuous score where larger means more likely to
         contain a herd.
-
-    Optional:
-        ``herd_type_label`` or ``herd_type_proba`` for the type task.
-        ``herd_size`` for the herd-size task.
+        ``herd_type_label``: predicted herd-type label for every validation row.
+        ``herd_type_proba``: herd-type probability table for every validation row.
+        ``herd_size``: predicted herd size for every validation row.
     """
 
-    location_score: pd.Series | np.ndarray | list[float]
+    location_score: pd.Series | np.ndarray | list[float] | None = None
     herd_type_label: pd.Series | np.ndarray | list[str] | None = None
     herd_type_proba: pd.DataFrame | None = None
     herd_size: pd.Series | np.ndarray | list[float] | None = None

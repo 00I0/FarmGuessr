@@ -69,6 +69,15 @@ class BenchmarkConfig:
     composite_weights: dict[str, float] = field(
         default_factory=lambda: {"location": 0.60, "farm_type": 0.25, "herd_size": 0.15}
     )
+    location_score_weights: dict[str, float] = field(
+        default_factory=lambda: {"ap": 0.55, "recall_at_p": 0.25, "nearest_distance": 0.20}
+    )
+    type_score_weights: dict[str, float] = field(
+        default_factory=lambda: {"macro_f1": 0.75, "log_loss": 0.25}
+    )
+    tau_loc_m: float = 5_000.0
+    tau_type: float = 1.0
+    tau_size: float = 1.0
     fold_assignment_path: Path | None = None
     model_factory: str | None = None
     model_config_path: Path | None = None
@@ -506,31 +515,46 @@ def normalize_prediction_bundle(predictions: PredictionBundle | dict[str, Any], 
 
     if isinstance(predictions, dict):
         predictions = PredictionBundle(**predictions)
-    location_score = pd.Series(predictions.location_score, index=index, dtype=float)
+    location_score = pd.Series(predictions.location_score, dtype=float)
     if len(location_score) != len(index):
         raise ValueError("location_score length does not match validation rows")
+    location_score.index = index
 
     if predictions.herd_type_label is None:
         raise ValueError("Model predictions must include herd_type_label for every validation row")
-    herd_type_label = pd.Series(predictions.herd_type_label, index=index, dtype="string")
+    herd_type_label = pd.Series(predictions.herd_type_label, dtype="string")
     if len(herd_type_label) != len(index):
         raise ValueError("herd_type_label length does not match validation rows")
+    herd_type_label.index = index
     if herd_type_label.isna().any():
         raise ValueError("herd_type_label predictions contain missing values")
 
     if predictions.herd_size is None:
         raise ValueError("Model predictions must include herd_size for every validation row")
-    herd_size = pd.Series(predictions.herd_size, index=index, dtype=float).clip(lower=0)
+    herd_size = pd.Series(predictions.herd_size, dtype=float).clip(lower=0)
     if len(herd_size) != len(index):
         raise ValueError("herd_size length does not match validation rows")
+    herd_size.index = index
     if herd_size.isna().any():
         raise ValueError("herd_size predictions contain missing values")
 
-    herd_type_proba = predictions.herd_type_proba
-    if herd_type_proba is not None:
-        herd_type_proba = pd.DataFrame(herd_type_proba, index=index)
-        if len(herd_type_proba) != len(index):
-            raise ValueError("herd_type_proba row count does not match validation rows")
+    if predictions.herd_type_proba is None:
+        raise ValueError("Model predictions must include herd_type_proba for every validation row")
+    herd_type_proba = pd.DataFrame(predictions.herd_type_proba)
+    herd_type_proba.columns = herd_type_proba.columns.astype(str)
+    if len(herd_type_proba) != len(index):
+        raise ValueError("herd_type_proba row count does not match validation rows")
+    herd_type_proba.index = index
+    if herd_type_proba.empty:
+        raise ValueError("herd_type_proba must contain at least one class column")
+    if herd_type_proba.isna().any().any():
+        raise ValueError("herd_type_proba predictions contain missing values")
+    if (herd_type_proba < 0).any().any():
+        raise ValueError("herd_type_proba predictions contain negative probabilities")
+    proba_row_sums = herd_type_proba.sum(axis=1)
+    if (~np.isfinite(proba_row_sums)).any() or (proba_row_sums <= 0).any():
+        raise ValueError("herd_type_proba rows must have positive finite probability mass")
+    herd_type_proba = herd_type_proba.div(proba_row_sums, axis=0)
 
     return PredictionBundle(
         location_score=location_score,
@@ -651,6 +675,31 @@ def multiclass_log_loss(y_true: pd.Series, proba: pd.DataFrame) -> float:
     return float(np.mean(losses)) if losses else math.nan
 
 
+def exp_score(value: float, tau: float) -> float:
+    """Convert a nonnegative error/distance to a bounded score."""
+
+    if value is None or math.isnan(value):
+        return math.nan
+    if tau <= 0:
+        raise ValueError(f"Tau values must be positive, got {tau}")
+    return float(math.exp(-max(float(value), 0.0) / tau))
+
+
+def weighted_score(components: dict[str, float], weights: dict[str, float]) -> float:
+    """Compute a strict weighted score; missing components count as zero."""
+
+    total_weight = float(sum(weights.values()))
+    if total_weight <= 0:
+        raise ValueError(f"Score weights must sum to a positive value, got {weights}")
+    score = 0.0
+    for name, weight in weights.items():
+        value = components.get(name, math.nan)
+        if value is None or math.isnan(value):
+            value = 0.0
+        score += float(weight) * float(value)
+    return float(score / total_weight)
+
+
 def evaluate_predictions(
     validation: pd.DataFrame,
     predictions: PredictionBundle,
@@ -683,7 +732,7 @@ def evaluate_predictions(
         metrics["farm_type_macro_f1"] = math.nan
         metrics["farm_type_balanced_accuracy"] = math.nan
 
-    if predictions.herd_type_proba is not None and len(positive_validation):
+    if len(positive_validation):
         proba = predictions.herd_type_proba.loc[positive_validation.index]
         metrics["farm_type_log_loss"] = multiclass_log_loss(positive_validation["herd_type_label"], proba)
     else:
@@ -699,10 +748,23 @@ def evaluate_predictions(
         metrics["herd_size_log1p_mae"] = math.nan
         metrics["herd_size_log1p_rmse"] = math.nan
 
-    metrics["location_score_component"] = metrics["location_average_precision"]
-    metrics["farm_type_score_component"] = metrics["farm_type_macro_f1"]
-    metrics["herd_size_score_component"] = (
-        math.exp(-metrics["herd_size_log1p_mae"]) if not math.isnan(metrics["herd_size_log1p_mae"]) else math.nan
+    metrics["location_nearest_distance_score"] = exp_score(metrics["nearest_pred_dist_mean_m"], config.tau_loc_m)
+    metrics["farm_type_log_loss_score"] = exp_score(metrics["farm_type_log_loss"], config.tau_type)
+    metrics["herd_size_score_component"] = exp_score(metrics["herd_size_log1p_mae"], config.tau_size)
+    metrics["location_score_component"] = weighted_score(
+        {
+            "ap": metrics["location_average_precision"],
+            "recall_at_p": metrics["location_recall_at_num_positives"],
+            "nearest_distance": metrics["location_nearest_distance_score"],
+        },
+        config.location_score_weights,
+    )
+    metrics["farm_type_score_component"] = weighted_score(
+        {
+            "macro_f1": metrics["farm_type_macro_f1"],
+            "log_loss": metrics["farm_type_log_loss_score"],
+        },
+        config.type_score_weights,
     )
     metrics["composite_score"] = composite_score(metrics, config.composite_weights, missing_as_zero=True)
     metrics["composite_score_available_tasks"] = composite_score(
@@ -933,6 +995,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-topology", action="store_true", help="Do not pass topology helper in FoldContext.")
     parser.add_argument("--top-n", type=int, nargs="+", default=[100, 500, 1000, 5000])
     parser.add_argument("--composite-weights", default="location=0.60,farm_type=0.25,herd_size=0.15")
+    parser.add_argument("--location-score-weights", default="ap=0.55,recall_at_p=0.25,nearest_distance=0.20")
+    parser.add_argument("--type-score-weights", default="macro_f1=0.75,log_loss=0.25")
+    parser.add_argument("--tau-loc-m", type=float, default=5_000.0)
+    parser.add_argument("--tau-type", type=float, default=1.0)
+    parser.add_argument("--tau-size", type=float, default=1.0)
     parser.add_argument("--fold-assignment-path", type=Path, default=None)
     parser.add_argument("--model-factory", default=None, help="Model factory as module or module:function.")
     parser.add_argument("--model-config", type=Path, default=None)
@@ -962,6 +1029,11 @@ def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
         provide_topology=not args.no_topology,
         top_n=tuple(args.top_n),
         composite_weights=parse_weights(args.composite_weights),
+        location_score_weights=parse_weights(args.location_score_weights),
+        type_score_weights=parse_weights(args.type_score_weights),
+        tau_loc_m=args.tau_loc_m,
+        tau_type=args.tau_type,
+        tau_size=args.tau_size,
         fold_assignment_path=args.fold_assignment_path.expanduser() if args.fold_assignment_path else None,
         model_factory=args.model_factory,
         model_config_path=args.model_config.expanduser() if args.model_config else None,

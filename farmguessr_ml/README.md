@@ -214,6 +214,106 @@ If the module exposes `create_model`, this shorter form is also valid:
   --model-factory farmguessr_models.my_model_v1
 ```
 
+## PyCharm Selected-File Launcher
+
+For interactive benchmarking from PyCharm, use the selected-file launcher:
+
+```text
+farmguessr_ml.benchmark_selected_model
+```
+
+This is a small wrapper around `farmguessr_ml.benchmark`. It derives the model
+factory from the currently focused model file and then runs the normal benchmark.
+
+Create a PyCharm run configuration:
+
+```text
+Run -> Edit Configurations... -> + -> Python
+```
+
+Set:
+
+```text
+Name:
+Benchmark Selected Model
+
+Run:
+Module name
+
+Module name:
+farmguessr_ml.benchmark_selected_model
+
+Python interpreter:
+/Users/oliver/Development/FarmGuessr/.venv/bin/python
+
+Working directory:
+/Users/oliver/Development/FarmGuessr
+```
+
+Use these parameters:
+
+```bash
+--model-file "$FilePath$"
+```
+
+Now open or focus a model file such as:
+
+```text
+farmguessr_models/mlx_boosting_baseline_v1.py
+```
+
+Then run `Benchmark Selected Model`. The launcher resolves that file to:
+
+```text
+--model-factory farmguessr_models.mlx_boosting_baseline_v1:create_model
+--experiment-name mlx_boosting_baseline_v1
+--git-label mlx_boosting_baseline_v1
+```
+
+If a config exists at:
+
+```text
+configs/mlx_boosting_baseline_v1.json
+```
+
+it is passed automatically as:
+
+```text
+--model-config configs/mlx_boosting_baseline_v1.json
+```
+
+Any extra benchmark options can be added after the selected-file option:
+
+```bash
+--model-file "$FilePath$"
+--n-folds 5
+--boundary-buffer-m 5000
+--require-clean-git
+```
+
+Useful launcher options:
+
+```bash
+--choose-file
+```
+
+Open a native file chooser instead of using the focused PyCharm file.
+
+```bash
+--print-only
+```
+
+Print the resolved benchmark arguments without running training.
+
+```bash
+--experiment-name custom_name
+--git-label custom_label
+--model-config configs/custom.json
+--no-auto-model-config
+```
+
+Override the derived experiment name, git label, or config lookup.
+
 ## Git Versioning Support
 
 The benchmark records git metadata in every run's `benchmark_metadata.json`.
@@ -325,14 +425,9 @@ row:
 PredictionBundle(
     location_score=...,
     herd_type_label=...,
+    herd_type_proba=...,
     herd_size=...,
 )
-```
-
-Optional:
-
-```python
-herd_type_proba=...
 ```
 
 The benchmark validates:
@@ -342,8 +437,13 @@ The benchmark validates:
 - no missing `herd_type_label`
 - no missing `herd_size`
 - `herd_size` is nonnegative after clipping
+- `herd_type_proba` has one row per validation cell
+- `herd_type_proba` has no missing or negative values
+- `herd_type_proba` rows have positive finite mass
 
-`herd_type_proba` is only used for optional log-loss reporting.
+`herd_type_proba` is row-normalized by the benchmark before log-loss is
+computed, so small floating-point row-sum drift is acceptable. The probability
+columns must be class labels matching `herd_type_label`.
 
 ## Leakage Rules
 
@@ -469,10 +569,13 @@ nearest_pred_dist_p90_m
 location_count_calibration_ratio
 ```
 
-The main location component used in the composite score is:
+The location task score used in the composite is:
 
-```python
-location_score_component = location_average_precision
+```text
+S_loc =
+    0.55 * location_average_precision
+  + 0.25 * location_recall_at_num_positives
+  + 0.20 * exp(-nearest_pred_dist_mean_m / tau_loc_m)
 ```
 
 Average precision is computed by sorting validation cells by `location_score`
@@ -486,6 +589,17 @@ Where:
 
 - `P` is the number of true positive validation cells
 - `k` indexes the ranked validation cells
+
+`location_recall_at_num_positives` is Recall@P, where `P` is the number of true
+positive validation cells in the fold. The nearest-distance term also uses the
+top-P predicted cells and measures the mean distance from each true positive
+cell to its nearest selected prediction.
+
+Default:
+
+```text
+tau_loc_m = 5000.0
+```
 
 ## Task 2: Herd Type
 
@@ -501,6 +615,7 @@ Required model output:
 
 ```python
 herd_type_label
+herd_type_proba
 ```
 
 Metrics:
@@ -508,18 +623,15 @@ Metrics:
 ```text
 farm_type_macro_f1
 farm_type_balanced_accuracy
-```
-
-Optional, if probabilities are returned:
-
-```text
 farm_type_log_loss
 ```
 
 The composite uses:
 
-```python
-farm_type_score_component = farm_type_macro_f1
+```text
+S_type =
+    0.75 * farm_type_macro_f1
+  + 0.25 * exp(-farm_type_log_loss / tau_type)
 ```
 
 Macro F1 is the unweighted mean of per-class F1:
@@ -530,6 +642,12 @@ macro_f1 = mean_c(F1_c)
 ```
 
 Balanced accuracy is the unweighted mean of per-class recall.
+
+Default:
+
+```text
+tau_type = 1.0
+```
 
 ## Task 3: Herd Size
 
@@ -567,14 +685,20 @@ sqrt(mean((log1p(predicted_herd_size) - log1p(true_herd_size))^2))
 
 For the composite score, lower MAE is converted to a higher-is-better score:
 
-```python
-herd_size_score_component = exp(-herd_size_log1p_mae)
+```text
+S_size = exp(-herd_size_log1p_mae / tau_size)
 ```
 
 This maps:
 
 - `0.0` log-MAE to `1.0`
 - larger errors toward `0.0`
+
+Default:
+
+```text
+tau_size = 1.0
+```
 
 ## Composite Score
 
@@ -590,16 +714,37 @@ Strict composite:
 
 ```text
 composite_score =
-    0.60 * location_average_precision
-  + 0.25 * farm_type_macro_f1
-  + 0.15 * exp(-herd_size_log1p_mae)
+    0.60 * S_loc
+  + 0.25 * S_type
+  + 0.15 * S_size
 ```
 
-Weights are configurable:
+With default task definitions:
+
+```text
+S_loc =
+    0.55 * AP
+  + 0.25 * Recall@P
+  + 0.20 * exp(-MeanNearestDist / tau_loc_m)
+
+S_type =
+    0.75 * MacroF1
+  + 0.25 * exp(-LogLoss / tau_type)
+
+S_size =
+    exp(-MAE_log1p / tau_size)
+```
+
+Weights and tau values are configurable:
 
 ```bash
 .venv/bin/python -m farmguessr_ml.benchmark \
   --composite-weights location=0.70,farm_type=0.20,herd_size=0.10 \
+  --location-score-weights ap=0.55,recall_at_p=0.25,nearest_distance=0.20 \
+  --type-score-weights macro_f1=0.75,log_loss=0.25 \
+  --tau-loc-m 5000 \
+  --tau-type 1.0 \
+  --tau-size 1.0 \
   --model-factory your_model:create_model
 ```
 
