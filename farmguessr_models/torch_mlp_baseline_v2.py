@@ -287,9 +287,9 @@ class TorchMLPBaseline:
     def __post_init__(self) -> None:
         self.config = dict(self.config or {})
         self.random_seed = int(self.config.get("random_seed", 42))
-        self.hidden_dims = tuple(int(value) for value in self.config.get("hidden_dims", (1024, 512, 256, 128)))
-        self.dropout = float(self.config.get("dropout", 0.20))
-        self.epochs = int(self.config.get("epochs", 8))
+        self.hidden_dims = tuple(int(value) for value in self.config.get("hidden_dims", (2048, 1024, 512, 256, 128)))
+        self.dropout = float(self.config.get("dropout", 0.30))
+        self.epochs = int(self.config.get("epochs", 10))
         self.batch_size = int(self.config.get("batch_size", 16384))
         self.optimizer_name = str(self.config.get("optimizer", "adamw")).lower()
         self.scheduler_name = str(self.config.get("scheduler", "cosine")).lower()
