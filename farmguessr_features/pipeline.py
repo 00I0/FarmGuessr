@@ -1689,6 +1689,14 @@ def download_soils(config: PipelineConfig, study_boundary_3035: gpd.GeoDataFrame
         "soil_sand_pct": "https://files.isric.org/soilgrids/latest/data/sand/sand_0-5cm_mean.vrt",
         "soil_silt_pct": "https://files.isric.org/soilgrids/latest/data/silt/silt_0-5cm_mean.vrt",
         "soil_awc": "https://files.isric.org/soilgrids/latest/data/awc/awc_0-5cm_mean.vrt",
+        "soil_ph_h2o": "https://files.isric.org/soilgrids/latest/data/phh2o/phh2o_0-5cm_mean.vrt",
+        "soil_organic_carbon": "https://files.isric.org/soilgrids/latest/data/soc/soc_0-5cm_mean.vrt",
+        "soil_bulk_density": "https://files.isric.org/soilgrids/latest/data/bdod/bdod_0-5cm_mean.vrt",
+        "soil_coarse_fragments": "https://files.isric.org/soilgrids/latest/data/cfvo/cfvo_0-5cm_mean.vrt",
+        "soil_cec": "https://files.isric.org/soilgrids/latest/data/cec/cec_0-5cm_mean.vrt",
+        "soil_nitrogen": "https://files.isric.org/soilgrids/latest/data/nitrogen/nitrogen_0-5cm_mean.vrt",
+        "soil_soc_density": "https://files.isric.org/soilgrids/latest/data/ocd/ocd_0-5cm_mean.vrt",
+        "soil_soc_stock": "https://files.isric.org/soilgrids/latest/data/ocs/ocs_0-30cm_mean.vrt",
     }
     minx, miny, maxx, maxy = study_boundary_3035.to_crs(config.wgs84_crs).total_bounds
     outputs = {}

@@ -60,6 +60,60 @@ outputs/feature_pipeline_metadata.json
 
 GeoParquet is used so the `geometry` column is preserved with CRS metadata.
 
+## ML Preparation
+
+The standard ML preparation keeps the 250 m circle features and converts larger
+cumulative neighborhood features into annuli:
+
+```bash
+python -m farmguessr_features.prepare_ml_tables
+```
+
+For grid-cell-only features, use the end-to-end grid-level pipeline. It builds
+raw grid features for the selected grid size with radius extraction disabled,
+then runs imputation, encoding, and Slovakia/training feature alignment:
+
+```bash
+python -m farmguessr_features.grid_level_pipeline --grid-resolution-m 500
+```
+
+The grid-level pipeline always includes land cover, population, terrain, OSM,
+protected-area, SoilGrids, and locally cached CLMS high-resolution-layer
+features. It does not expose skip flags for those sources because the grid-level
+table is intended to be the full geographical feature set.
+
+For a bounded smoke test, process only the first training chunk and first
+Slovakia chunk. Test outputs include `_first_chunk` in the filename so they do
+not overwrite full runs:
+
+```bash
+python -m farmguessr_features.grid_level_pipeline --grid-resolution-m 500 --first-chunk-only
+```
+
+To reuse an existing raw grid-level extraction and only rerun preparation:
+
+```bash
+python -m farmguessr_features.grid_level_pipeline --grid-resolution-m 500 --skip-raw-extraction
+```
+
+Grid-level outputs are written to:
+
+```text
+outputs/grid_level/training_features_grid_level_500m.parquet
+outputs/grid_level/slovakia_features_grid_level_500m.parquet
+outputs/grid_level/feature_pipeline_metadata_grid_level_500m.json
+outputs/ml_prepared/training_ml_prepared_grid_level_500m.parquet
+outputs/ml_prepared/slovakia_ml_prepared_grid_level_500m.parquet
+outputs/ml_prepared/ml_prep_metadata_grid_level_500m.json
+```
+
+The lower-level preparation-only module is still available when you already
+have custom raw input paths:
+
+```bash
+python -m farmguessr_features.prepare_grid_level_ml_tables
+```
+
 ## Downloaded Reference Layers
 
 The pipeline downloads and caches reference layers automatically:

@@ -37,8 +37,9 @@ from farmguessr_ml.model_interface import FoldContext, PredictionBundle, Spatial
 
 LOGGER = logging.getLogger("farmguessr_benchmark")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_TRAINING_TABLE = PROJECT_ROOT / "outputs" / "ml_prepared" / "training_ml_prepared.parquet"
-DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "benchmarks"
+# DEFAULT_TRAINING_TABLE = PROJECT_ROOT / "outputs" / "ml_prepared" / "training_ml_prepared.parquet"
+DEFAULT_TRAINING_TABLE = PROJECT_ROOT / "outputs" / "ml_prepared" / "training_ml_prepared_grid_level_200m.parquet"
+DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "benchmarks" / 'grid_based'
 NEGATIVE_LABEL = "no_herd"
 TARGET_COLUMNS = ("herd_type_label", "herd_size")
 FORBIDDEN_FEATURE_COLUMNS = {

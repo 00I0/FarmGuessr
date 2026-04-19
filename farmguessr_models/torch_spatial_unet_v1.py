@@ -50,12 +50,6 @@ def create_model(config: dict[str, Any]):
 
 
 def select_torch_device() -> torch.device:
-    """Select the preferred torch device in one explicit place."""
-
-    if _mps_is_available() and _device_is_usable(torch.device("mps")):
-        return torch.device("mps")
-    if torch.cuda.is_available() and _device_is_usable(torch.device("cuda")):
-        return torch.device("cuda")
     return torch.device("cpu")
 
 
@@ -72,22 +66,47 @@ def _device_is_usable(device: torch.device) -> bool:
     return True
 
 
+class SEBlock(nn.Module):
+    def __init__(self, channels: int, reduction: int = 8):
+        super().__init__()
+        self.squeeze = nn.AdaptiveAvgPool2d(1)
+        self.excitation = nn.Sequential(
+            nn.Linear(channels, max(1, channels // reduction), bias=False),
+            nn.GELU(),
+            nn.Linear(max(1, channels // reduction), channels, bias=False),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, _, _ = x.size()
+        y = self.squeeze(x).view(b, c)
+        y = self.excitation(y).view(b, c, 1, 1)
+        return x * y.expand_as(x)
+
+
 class ConvBlock(nn.Module):
-    """Two-convolution U-Net block."""
+    """Residual U-Net block with SE layer."""
 
     def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
         self.block = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
-            nn.GroupNorm(num_groups=_group_norm_groups(out_channels), num_channels=out_channels),
-            nn.Mish(),
+            nn.GroupNorm(1, out_channels),
+            nn.GELU(),
             nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
-            nn.GroupNorm(num_groups=_group_norm_groups(out_channels), num_channels=out_channels),
-            nn.Mish(),
+            nn.GroupNorm(1, out_channels),
+            nn.GELU(),
+            SEBlock(out_channels)
         )
+        self.shortcut = nn.Sequential()
+        if in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1),
+                nn.GroupNorm(1, out_channels)
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
+        return self.block(x) + self.shortcut(x)
 
 
 class DownBlock(nn.Module):
@@ -106,7 +125,10 @@ class UpBlock(nn.Module):
 
     def __init__(self, in_channels: int, skip_channels: int, out_channels: int) -> None:
         super().__init__()
-        self.up = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2)
+        self.up = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        )
         self.conv = ConvBlock(out_channels + skip_channels, out_channels)
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
@@ -247,6 +269,11 @@ class SpatialPatchDataset(Dataset):
         )
         self.origins = patch_groups.origins
         self.groups = patch_groups.groups
+        self.augment = False
+
+    def train_mode(self, augment: bool = True) -> "SpatialPatchDataset":
+        self.augment = augment
+        return self
 
     def __len__(self) -> int:
         return len(self.origins)
@@ -272,6 +299,7 @@ class SpatialPatchDataset(Dataset):
         herd_type_patch[local_rows, local_cols] = self.herd_type[indices]
         herd_size_patch[local_rows, local_cols] = self.herd_size[indices]
         model_input = np.concatenate([feature_patch, observed[None].astype(np.float32)], axis=0)
+
         return (
             torch.from_numpy(model_input),
             torch.from_numpy(observed),
@@ -348,24 +376,27 @@ def compute_spatial_multitask_loss(
     herd_type_target = herd_type_target.long()
 
     presence_raw = presence_criterion(outputs["presence_logits"], presence_target)
-    presence_loss = presence_raw[observed_mask].mean()
+    num_observed = int(observed_mask.sum().item())
+    
+    if num_observed > 0:
+        obs_b, obs_r, obs_c = observed_mask.nonzero(as_tuple=True)
+        presence_loss = presence_raw[obs_b, obs_r, obs_c].mean()
+    else:
+        presence_loss = outputs["presence_logits"].sum() * 0.0
 
     positive_mask = observed_mask & presence_target.eq(1.0)
     num_positive = int(positive_mask.sum().item())
     if num_positive > 0:
-        type_logits = outputs["herd_type_logits"].permute(0, 2, 3, 1)[positive_mask]
-        herd_type_loss = F.cross_entropy(type_logits, herd_type_target[positive_mask])
-        herd_size_loss = F.smooth_l1_loss(outputs["herd_size_pred"][positive_mask], herd_size_target[positive_mask])
+        pos_b, pos_r, pos_c = positive_mask.nonzero(as_tuple=True)
+        type_logits = outputs["herd_type_logits"].permute(0, 2, 3, 1)[pos_b, pos_r, pos_c]
+        herd_type_loss = F.cross_entropy(type_logits, herd_type_target[pos_b, pos_r, pos_c])
+        herd_size_loss = F.smooth_l1_loss(outputs["herd_size_pred"][pos_b, pos_r, pos_c], herd_size_target[pos_b, pos_r, pos_c])
     else:
         herd_type_loss = outputs["herd_type_logits"].sum() * 0.0
         herd_size_loss = outputs["herd_size_pred"].sum() * 0.0
 
-    total_loss = uncertainty_loss(
-        location_loss=presence_loss,
-        herd_type_loss=herd_type_loss,
-        herd_size_loss=herd_size_loss,
-        active_tasks=(True, num_positive > 0, num_positive > 0),
-    )
+    total_loss = presence_loss + (0.5 * herd_type_loss) + (0.5 * herd_size_loss)
+    
     return SpatialLossOutput(
         total_loss=total_loss,
         presence_loss=presence_loss,
@@ -427,12 +458,12 @@ class TorchSpatialUNet:
         self.depth = int(self.config.get("depth", 4))
         if self.patch_size < 2**self.depth:
             raise ValueError("patch_size must be at least 2 ** depth")
-        self.dropout = float(self.config.get("dropout", 0.10))
-        self.epochs = int(self.config.get("epochs", 18))
-        self.batch_size = int(self.config.get("batch_size", 4))
+        self.dropout = float(self.config.get("dropout", 0.20))
+        self.epochs = int(self.config.get("epochs", 10))
+        self.batch_size = int(self.config.get("batch_size", 8))
         self.optimizer_name = str(self.config.get("optimizer", "adamw")).lower()
         self.scheduler_name = str(self.config.get("scheduler", "cosine")).lower()
-        self.learning_rate = float(self.config.get("learning_rate", 1e-3))
+        self.learning_rate = float(self.config.get("learning_rate", 5e-4))
         self.weight_decay = float(self.config.get("weight_decay", 5e-3))
         self.onecycle_div_factor = float(self.config.get("onecycle_div_factor", 10.0))
         self.onecycle_final_div_factor = float(self.config.get("onecycle_final_div_factor", 100.0))
@@ -503,9 +534,6 @@ class TorchSpatialUNet:
             depth=self.depth,
             dropout=self.dropout,
         ).to(self.device_)
-        self.uncertainty_loss_ = HomoscedasticUncertaintyLoss(
-            initial_log_sigma=float(self.config.get("initial_log_sigma", 0.0))
-        ).to(self.device_)
 
         dataset = SpatialPatchDataset(
             features=X,
@@ -518,7 +546,7 @@ class TorchSpatialUNet:
             stride=self.patch_stride,
             n_rows=context.topology.n_rows,
             n_cols=context.topology.n_cols,
-        )
+        ).train_mode(True)
         loader = DataLoader(
             dataset,
             batch_size=max(1, self.batch_size),
@@ -569,7 +597,7 @@ class TorchSpatialUNet:
                     presence_target=batch_present,
                     herd_type_target=batch_type,
                     herd_size_target=batch_size_log,
-                    uncertainty_loss=self.uncertainty_loss_,
+                    uncertainty_loss=None,
                     presence_criterion=self.presence_criterion_,
                 )
                 if not torch.isfinite(losses.total_loss):
@@ -583,7 +611,7 @@ class TorchSpatialUNet:
                 losses.total_loss.backward()
                 if self.gradient_clip_norm > 0:
                     grad_norm = nn.utils.clip_grad_norm_(
-                        [*self.network_.parameters(), *self.uncertainty_loss_.parameters()],
+                        self.network_.parameters(),
                         self.gradient_clip_norm,
                     )
                     if not bool(torch.isfinite(grad_norm).item()):
@@ -738,9 +766,9 @@ class TorchSpatialUNet:
         return (proba / row_sums).astype(np.float32, copy=False)
 
     def _make_optimizer(self) -> torch.optim.Optimizer:
-        if self.network_ is None or self.uncertainty_loss_ is None:
+        if self.network_ is None:
             raise RuntimeError("Network is not initialized")
-        params = [*self.network_.parameters(), *self.uncertainty_loss_.parameters()]
+        params = list(self.network_.parameters())
         if self.optimizer_name == "adamw":
             return torch.optim.AdamW(params, lr=self.learning_rate, weight_decay=self.weight_decay)
         if self.optimizer_name == "adam":
