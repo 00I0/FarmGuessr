@@ -13,6 +13,7 @@ warmup schedule for the first training epochs.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import math
@@ -33,6 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRAINING_TABLE = PROJECT_ROOT / "outputs" / "ml_prepared" / "training_ml_prepared_grid_level_200m.parquet"
 DEFAULT_SLOVAKIA_TABLE = PROJECT_ROOT / "outputs" / "ml_prepared" / "slovakia_ml_prepared_grid_level_200m.parquet"
 DEFAULT_OUTPUT_PATH = PROJECT_ROOT / "outputs" / "autoencoders" / "torch_cnn_autoencoder_v5.pt"
+DEFAULT_RESUME_PATH = PROJECT_ROOT / "outputs" / "autoencoders" / "my_torch_cnn_autoencoder_v5_01.pt"
 OHE_FAMILY_PREFIXES = (
     "clc_code_",
     "nearest_road_class_",
@@ -68,15 +70,16 @@ class AutoencoderConfig:
     grid_resolution_m: float = 200.0
     patch_size: int = 160
     patch_stride: int = 80
-    base_channels: int = 48
-    latent_channels: int = 128
+    base_channels: int = 32
+    latent_channels: int = 64
     depth: int = 4
-    encoder_channel_multiplier: float = 1.50
-    decoder_channel_multiplier: float = 0.50
+    encoder_channel_multiplier: float = 1.0
+    decoder_channel_multiplier: float = 0.375
     dropout: float = 0.10
     mask_ratio: float = 0.10
     block_mask_ratio: float = 0.30
     mask_warmup_epochs: int = 10
+    validation_corruption_draws: int = 5
     block_size_min: int = 5
     block_size_max: int = 15
     family_mask_probability: float = 0.10
@@ -86,13 +89,13 @@ class AutoencoderConfig:
     visible_reconstruction_weight: float = 0.05
     latent_consistency_weight: float = 0.25
     consistency_loss: str = "vicreg"
-    vicreg_invariance_weight: float = 25.0
-    vicreg_variance_weight: float = 25.0
+    vicreg_invariance_weight: float = 15.0
+    vicreg_variance_weight: float = 15.0
     vicreg_covariance_weight: float = 1.0
-    projection_hidden_dim: int = 256
-    projection_dim: int = 128
+    projection_hidden_dim: int = 128
+    projection_dim: int = 64
     consistency_stop_gradient: bool = False
-    epochs: int = 50
+    epochs: int = 100
     batch_size: int = 6
     learning_rate: float = 1e-3
     weight_decay: float = 1e-4
@@ -100,10 +103,13 @@ class AutoencoderConfig:
     scheduler: str = "cosine"
     validation_fraction: float = 0.05
     validation_macro_tile_size: int = 256
-    early_stopping_patience: int = 6
+    early_stopping_patience: int = 12
     gradient_clip_norm: float = 5.0
+    save_epoch_checkpoints: bool = True
+    epoch_checkpoint_dir: Path | None = None
     num_workers: int = 0
     random_seed: int = 42
+    resume_from: Path | None = None
     use_amp: bool = True
     log_every: int = 1
 
@@ -489,6 +495,8 @@ class RasterPatchDataset(Dataset):
         gaussian_noise_std: float,
         center_crop_fraction: float,
         feature_groups: tuple[np.ndarray, ...],
+        deterministic_seed: int | None = None,
+        corruption_draw: int = 0,
     ) -> None:
         self.features = features.astype(np.float32, copy=False)
         self.grid_rows = grid_rows.astype(np.int32, copy=False)
@@ -503,6 +511,8 @@ class RasterPatchDataset(Dataset):
         self.gaussian_noise_std = float(gaussian_noise_std)
         self.center_crop_fraction = float(center_crop_fraction)
         self.feature_groups = feature_groups
+        self.deterministic_seed = deterministic_seed
+        self.corruption_draw = int(corruption_draw)
         patch_groups = make_patch_groups(
             self.grid_rows,
             self.grid_cols,
@@ -529,30 +539,8 @@ class RasterPatchDataset(Dataset):
             col0=col0,
             patch_size=self.patch_size,
         )
-        corrupted_a, known_mask_a, reconstruction_mask_a = corrupt_patch(
-            clean=clean,
-            observed=observed,
-            mask_ratio=self.mask_ratio,
-            block_mask_ratio=self.block_mask_ratio,
-            block_size_min=self.block_size_min,
-            block_size_max=self.block_size_max,
-            family_mask_probability=self.family_mask_probability,
-            cell_dropout=self.cell_dropout,
-            gaussian_noise_std=self.gaussian_noise_std,
-            feature_groups=self.feature_groups,
-        )
-        corrupted_b, known_mask_b, reconstruction_mask_b = corrupt_patch(
-            clean=clean,
-            observed=observed,
-            mask_ratio=self.mask_ratio,
-            block_mask_ratio=self.block_mask_ratio,
-            block_size_min=self.block_size_min,
-            block_size_max=self.block_size_max,
-            family_mask_probability=self.family_mask_probability,
-            cell_dropout=self.cell_dropout,
-            gaussian_noise_std=self.gaussian_noise_std,
-            feature_groups=self.feature_groups,
-        )
+        corrupted_a, known_mask_a, reconstruction_mask_a = self._corrupt_patch(clean, observed, item=item, view=0)
+        corrupted_b, known_mask_b, reconstruction_mask_b = self._corrupt_patch(clean, observed, item=item, view=1)
         model_input_a = np.concatenate([corrupted_a, known_mask_a, observed[None].astype(np.float32)], axis=0)
         model_input_b = np.concatenate([corrupted_b, known_mask_b, observed[None].astype(np.float32)], axis=0)
         observed_feature_mask = np.broadcast_to(observed[None], clean.shape).astype(bool)
@@ -570,6 +558,49 @@ class RasterPatchDataset(Dataset):
             torch.from_numpy(observed_feature_mask.copy()),
             torch.from_numpy(center_loss_mask),
         )
+
+    def _corrupt_patch(
+        self,
+        clean: np.ndarray,
+        observed: np.ndarray,
+        *,
+        item: int,
+        view: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.deterministic_seed is None:
+            return self._corrupt_patch_with_current_rng(clean, observed)
+
+        state = np.random.get_state()
+        try:
+            np.random.seed(self._corruption_seed(item=item, view=view))
+            return self._corrupt_patch_with_current_rng(clean, observed)
+        finally:
+            np.random.set_state(state)
+
+    def _corrupt_patch_with_current_rng(
+        self,
+        clean: np.ndarray,
+        observed: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return corrupt_patch(
+            clean=clean,
+            observed=observed,
+            mask_ratio=self.mask_ratio,
+            block_mask_ratio=self.block_mask_ratio,
+            block_size_min=self.block_size_min,
+            block_size_max=self.block_size_max,
+            family_mask_probability=self.family_mask_probability,
+            cell_dropout=self.cell_dropout,
+            gaussian_noise_std=self.gaussian_noise_std,
+            feature_groups=self.feature_groups,
+        )
+
+    def _corruption_seed(self, *, item: int, view: int) -> int:
+        seed = int(self.deterministic_seed or 0)
+        seed += int(item) * 1_000_003
+        seed += int(self.corruption_draw) * 104_729
+        seed += int(view) * 9_176
+        return seed % (2**32 - 1)
 
 
 def load_prepared_raster_data(config: AutoencoderConfig) -> PreparedRasterData:
@@ -830,6 +861,25 @@ def reconstruction_loss(
     *,
     visible_weight: float,
 ) -> torch.Tensor:
+    return reconstruction_loss_components(
+        reconstructed,
+        target,
+        reconstruction_mask,
+        observed_feature_mask,
+        center_loss_mask,
+        visible_weight=visible_weight,
+    )["total"]
+
+
+def reconstruction_loss_components(
+    reconstructed: torch.Tensor,
+    target: torch.Tensor,
+    reconstruction_mask: torch.Tensor,
+    observed_feature_mask: torch.Tensor,
+    center_loss_mask: torch.Tensor,
+    *,
+    visible_weight: float,
+) -> dict[str, torch.Tensor]:
     raw = F.smooth_l1_loss(reconstructed, target, reduction="none")
     reconstruction_mask = reconstruction_mask.to(dtype=raw.dtype)
     observed_feature_mask = observed_feature_mask.to(dtype=raw.dtype)
@@ -845,7 +895,13 @@ def reconstruction_loss(
         / centered_reconstruction_mask.sum().clamp_min(1.0)
     )
     if visible_weight <= 0:
-        return masked_loss
+        zero = masked_loss.detach() * 0.0
+        return {
+            "total": masked_loss,
+            "masked": masked_loss,
+            "visible": zero,
+            "weighted_visible": zero,
+        }
     centered_observed_mask = observed_feature_mask * center_loss_mask
     centered_observed_mask = torch.where(
         centered_observed_mask.sum() > 0,
@@ -853,7 +909,13 @@ def reconstruction_loss(
         observed_feature_mask,
     )
     visible_loss = (raw * centered_observed_mask).sum() / centered_observed_mask.sum().clamp_min(1.0)
-    return masked_loss + float(visible_weight) * visible_loss
+    weighted_visible = float(visible_weight) * visible_loss
+    return {
+        "total": masked_loss + weighted_visible,
+        "masked": masked_loss,
+        "visible": visible_loss,
+        "weighted_visible": weighted_visible,
+    }
 
 
 def latent_consistency_loss(
@@ -866,9 +928,30 @@ def latent_consistency_loss(
     variance_weight: float,
     covariance_weight: float,
 ) -> torch.Tensor:
+    return latent_consistency_components(
+        projection_a,
+        projection_b,
+        method=method,
+        stop_gradient=stop_gradient,
+        invariance_weight=invariance_weight,
+        variance_weight=variance_weight,
+        covariance_weight=covariance_weight,
+    )["total"]
+
+
+def latent_consistency_components(
+    projection_a: torch.Tensor,
+    projection_b: torch.Tensor,
+    *,
+    method: str,
+    stop_gradient: bool,
+    invariance_weight: float,
+    variance_weight: float,
+    covariance_weight: float,
+) -> dict[str, torch.Tensor]:
     method = method.lower()
     if method == "vicreg":
-        return vicreg_loss(
+        return vicreg_components(
             projection_a,
             projection_b,
             invariance_weight=invariance_weight,
@@ -881,7 +964,15 @@ def latent_consistency_loss(
         projection_b = projection_b.detach()
     projection_a = F.normalize(projection_a, dim=1)
     projection_b = F.normalize(projection_b, dim=1)
-    return 1.0 - F.cosine_similarity(projection_a, projection_b, dim=1).mean()
+    cosine = 1.0 - F.cosine_similarity(projection_a, projection_b, dim=1).mean()
+    zero = cosine.detach() * 0.0
+    return {
+        "total": cosine,
+        "cosine": cosine,
+        "vicreg_invariance": zero,
+        "vicreg_variance": zero,
+        "vicreg_covariance": zero,
+    }
 
 
 def vicreg_loss(
@@ -892,14 +983,38 @@ def vicreg_loss(
     variance_weight: float,
     covariance_weight: float,
 ) -> torch.Tensor:
+    return vicreg_components(
+        projection_a,
+        projection_b,
+        invariance_weight=invariance_weight,
+        variance_weight=variance_weight,
+        covariance_weight=covariance_weight,
+    )["total"]
+
+
+def vicreg_components(
+    projection_a: torch.Tensor,
+    projection_b: torch.Tensor,
+    *,
+    invariance_weight: float,
+    variance_weight: float,
+    covariance_weight: float,
+) -> dict[str, torch.Tensor]:
     invariance = F.mse_loss(projection_a, projection_b)
     variance = vicreg_variance_loss(projection_a) + vicreg_variance_loss(projection_b)
     covariance = vicreg_covariance_loss(projection_a) + vicreg_covariance_loss(projection_b)
-    return (
+    total = (
         float(invariance_weight) * invariance
         + float(variance_weight) * variance
         + float(covariance_weight) * covariance
     )
+    return {
+        "total": total,
+        "cosine": total.detach() * 0.0,
+        "vicreg_invariance": invariance,
+        "vicreg_variance": variance,
+        "vicreg_covariance": covariance,
+    }
 
 
 def vicreg_variance_loss(projection: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
@@ -1018,14 +1133,31 @@ def set_dataset_mask_ratios(dataset: RasterPatchDataset, *, mask_ratio: float, b
     dataset.block_mask_ratio = float(block_mask_ratio)
 
 
-def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
-    """Train and save the CNN autoencoder checkpoint."""
+def set_dataset_corruption_draw(dataset: RasterPatchDataset, corruption_draw: int) -> None:
+    dataset.corruption_draw = int(corruption_draw)
 
-    validate_config(config)
-    set_random_seed(config.random_seed)
-    device = select_torch_device()
-    data = load_prepared_raster_data(config)
-    dataset = RasterPatchDataset(
+
+def average_metric_dicts(metrics: list[dict[str, float]]) -> dict[str, float]:
+    if not metrics:
+        return {}
+    keys = set().union(*(metric.keys() for metric in metrics))
+    return {
+        key: sum(float(metric.get(key, 0.0)) for metric in metrics) / float(len(metrics))
+        for key in sorted(keys)
+    }
+
+
+def prefixed_metrics(prefix: str, metrics: dict[str, float]) -> dict[str, float]:
+    return {f"{prefix}_{key}": float(value) for key, value in metrics.items()}
+
+
+def make_raster_patch_dataset(
+    data: PreparedRasterData,
+    config: AutoencoderConfig,
+    *,
+    deterministic_seed: int | None,
+) -> RasterPatchDataset:
+    return RasterPatchDataset(
         features=data.features,
         grid_rows=data.grid_rows,
         grid_cols=data.grid_cols,
@@ -1042,15 +1174,27 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
         gaussian_noise_std=config.gaussian_noise_std,
         center_crop_fraction=config.center_crop_fraction,
         feature_groups=build_feature_groups(data.feature_columns),
+        deterministic_seed=deterministic_seed,
     )
+
+
+def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
+    """Train and save the CNN autoencoder checkpoint."""
+
+    validate_config(config)
+    set_random_seed(config.random_seed)
+    device = select_torch_device()
+    data = load_prepared_raster_data(config)
+    train_dataset = make_raster_patch_dataset(data, config, deterministic_seed=None)
+    validation_dataset = make_raster_patch_dataset(data, config, deterministic_seed=config.random_seed + 10_000)
     train_indices, validation_indices = split_patch_indices(
-        dataset.origins,
+        train_dataset.origins,
         config.validation_fraction,
         config.random_seed,
         macro_tile_size=config.validation_macro_tile_size,
     )
     train_loader = DataLoader(
-        Subset(dataset, train_indices.tolist()),
+        Subset(train_dataset, train_indices.tolist()),
         batch_size=max(1, config.batch_size),
         shuffle=True,
         generator=torch.Generator().manual_seed(config.random_seed),
@@ -1059,7 +1203,7 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
         worker_init_fn=seed_worker,
     )
     validation_loader = DataLoader(
-        Subset(dataset, validation_indices.tolist()),
+        Subset(validation_dataset, validation_indices.tolist()),
         batch_size=max(1, config.batch_size),
         shuffle=False,
         num_workers=max(0, config.num_workers),
@@ -1078,6 +1222,9 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
         projection_dim=config.projection_dim,
         dropout=config.dropout,
     ).to(device)
+    if config.resume_from is not None:
+        load_pretrained_model_state(model, config.resume_from, map_location=device)
+        LOGGER.info("Loaded pretrained autoencoder weights from %s", config.resume_from)
     optimizer = make_optimizer(model, config)
     scheduler = make_scheduler(
         optimizer,
@@ -1092,10 +1239,10 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
             "Training CNN autoencoder: rows=%s patches=%s train_patches=%s val_patches=%s "
             "features=%s grid=%sx%s device=%s epochs=%s batch_size=%s "
             "mask=random%.2f block%.2f warmup_epochs=%s center_crop=%.2f consistency=%s@%.2f "
-            "val_macro_tile=%s"
+            "val_macro_tile=%s val_corruption_draws=%s resume_from=%s epoch_checkpoint_dir=%s"
         ),
         len(data.features),
-        len(dataset),
+        len(train_dataset),
         len(train_indices),
         len(validation_indices),
         len(data.feature_columns),
@@ -1111,6 +1258,9 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
         config.consistency_loss,
         config.latent_consistency_weight,
         config.validation_macro_tile_size,
+        config.validation_corruption_draws,
+        config.resume_from,
+        epoch_checkpoint_dir(config),
     )
 
     best_validation_loss = math.inf
@@ -1118,88 +1268,165 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
     epochs_without_improvement = 0
     history: list[dict[str, float]] = []
     best_state: dict[str, torch.Tensor] | None = None
+    current_epoch = 0
 
-    for epoch in range(1, max(1, config.epochs) + 1):
-        epoch_mask_ratio, epoch_block_mask_ratio = scheduled_mask_ratios(config, epoch)
-        set_dataset_mask_ratios(dataset, mask_ratio=epoch_mask_ratio, block_mask_ratio=epoch_block_mask_ratio)
-        train_loss = run_epoch(
-            model,
-            train_loader,
-            device=device,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            scaler=scaler,
-            use_amp=use_amp,
-            gradient_clip_norm=config.gradient_clip_norm,
-            visible_reconstruction_weight=config.visible_reconstruction_weight,
-            latent_consistency_weight=config.latent_consistency_weight,
-            consistency_loss_name=config.consistency_loss,
-            consistency_stop_gradient=config.consistency_stop_gradient,
-            vicreg_invariance_weight=config.vicreg_invariance_weight,
-            vicreg_variance_weight=config.vicreg_variance_weight,
-            vicreg_covariance_weight=config.vicreg_covariance_weight,
-        )
-        set_dataset_mask_ratios(dataset, mask_ratio=config.mask_ratio, block_mask_ratio=config.block_mask_ratio)
-        validation_loss = run_epoch(
-            model,
-            validation_loader,
-            device=device,
-            optimizer=None,
-            scheduler=None,
-            scaler=None,
-            use_amp=False,
-            gradient_clip_norm=0.0,
-            visible_reconstruction_weight=config.visible_reconstruction_weight,
-            latent_consistency_weight=config.latent_consistency_weight,
-            consistency_loss_name=config.consistency_loss,
-            consistency_stop_gradient=config.consistency_stop_gradient,
-            vicreg_invariance_weight=config.vicreg_invariance_weight,
-            vicreg_variance_weight=config.vicreg_variance_weight,
-            vicreg_covariance_weight=config.vicreg_covariance_weight,
-        )
-        history.append(
-            {
-                "epoch": float(epoch),
-                "train_loss": train_loss,
-                "validation_loss": validation_loss,
-                "train_mask_ratio": epoch_mask_ratio,
-                "train_block_mask_ratio": epoch_block_mask_ratio,
-            }
-        )
-
-        if config.log_every > 0 and epoch % config.log_every == 0:
-            LOGGER.info(
-                "Epoch %s/%s train_loss=%.6f validation_loss=%.6f train_mask=%.4f train_block=%.4f",
-                epoch,
-                config.epochs,
-                train_loss,
-                validation_loss,
-                epoch_mask_ratio,
-                epoch_block_mask_ratio,
+    try:
+        for epoch in range(1, max(1, config.epochs) + 1):
+            current_epoch = epoch
+            epoch_mask_ratio, epoch_block_mask_ratio = scheduled_mask_ratios(config, epoch)
+            set_dataset_mask_ratios(train_dataset, mask_ratio=epoch_mask_ratio, block_mask_ratio=epoch_block_mask_ratio)
+            train_metrics = run_epoch(
+                model,
+                train_loader,
+                device=device,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                use_amp=use_amp,
+                gradient_clip_norm=config.gradient_clip_norm,
+                visible_reconstruction_weight=config.visible_reconstruction_weight,
+                latent_consistency_weight=config.latent_consistency_weight,
+                consistency_loss_name=config.consistency_loss,
+                consistency_stop_gradient=config.consistency_stop_gradient,
+                vicreg_invariance_weight=config.vicreg_invariance_weight,
+                vicreg_variance_weight=config.vicreg_variance_weight,
+                vicreg_covariance_weight=config.vicreg_covariance_weight,
+            )
+            set_dataset_mask_ratios(validation_dataset, mask_ratio=config.mask_ratio, block_mask_ratio=config.block_mask_ratio)
+            validation_draw_metrics: list[dict[str, float]] = []
+            for draw in range(max(1, config.validation_corruption_draws)):
+                set_dataset_corruption_draw(validation_dataset, draw)
+                validation_draw_metrics.append(
+                    run_epoch(
+                        model,
+                        validation_loader,
+                        device=device,
+                        optimizer=None,
+                        scheduler=None,
+                        scaler=None,
+                        use_amp=False,
+                        gradient_clip_norm=0.0,
+                        visible_reconstruction_weight=config.visible_reconstruction_weight,
+                        latent_consistency_weight=config.latent_consistency_weight,
+                        consistency_loss_name=config.consistency_loss,
+                        consistency_stop_gradient=config.consistency_stop_gradient,
+                        vicreg_invariance_weight=config.vicreg_invariance_weight,
+                        vicreg_variance_weight=config.vicreg_variance_weight,
+                        vicreg_covariance_weight=config.vicreg_covariance_weight,
+                    )
+                )
+            validation_metrics = average_metric_dicts(validation_draw_metrics)
+            train_loss = train_metrics["loss"]
+            validation_loss = validation_metrics["loss"]
+            history.append(
+                {
+                    "epoch": float(epoch),
+                    "train_loss": train_loss,
+                    "validation_loss": validation_loss,
+                    **prefixed_metrics("train", train_metrics),
+                    **prefixed_metrics("validation", validation_metrics),
+                    "train_mask_ratio": epoch_mask_ratio,
+                    "train_block_mask_ratio": epoch_block_mask_ratio,
+                    "validation_corruption_draws": float(max(1, config.validation_corruption_draws)),
+                }
             )
 
-        if validation_loss < best_validation_loss:
-            best_validation_loss = validation_loss
-            best_epoch = epoch
-            epochs_without_improvement = 0
-            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-            save_checkpoint(
-                config.output_path,
-                model_state=best_state,
-                config=config,
-                data=data,
+            if config.log_every > 0 and epoch % config.log_every == 0:
+                LOGGER.info(
+                    (
+                        "Epoch %s/%s train_total=%.6f train_recon=%.6f train_masked=%.6f "
+                        "train_visible=%.6f train_consistency=%.6f train_weighted_consistency=%.6f "
+                        "val_total=%.6f val_recon=%.6f val_masked=%.6f val_visible=%.6f "
+                        "val_consistency=%.6f val_weighted_consistency=%.6f "
+                        "vicreg_inv=%.6f vicreg_var=%.6f vicreg_cov=%.6f "
+                        "train_mask=%.4f train_block=%.4f val_draws=%s"
+                    ),
+                    epoch,
+                    config.epochs,
+                    train_metrics["loss"],
+                    train_metrics["reconstruction_loss"],
+                    train_metrics["reconstruction_masked_loss"],
+                    train_metrics["reconstruction_visible_loss"],
+                    train_metrics["consistency_loss"],
+                    train_metrics["weighted_consistency_loss"],
+                    validation_metrics["loss"],
+                    validation_metrics["reconstruction_loss"],
+                    validation_metrics["reconstruction_masked_loss"],
+                    validation_metrics["reconstruction_visible_loss"],
+                    validation_metrics["consistency_loss"],
+                    validation_metrics["weighted_consistency_loss"],
+                    validation_metrics["vicreg_invariance_loss"],
+                    validation_metrics["vicreg_variance_loss"],
+                    validation_metrics["vicreg_covariance_loss"],
+                    epoch_mask_ratio,
+                    epoch_block_mask_ratio,
+                    max(1, config.validation_corruption_draws),
+                )
+
+            current_state: dict[str, torch.Tensor] | None = None
+            if validation_loss < best_validation_loss:
+                best_validation_loss = validation_loss
+                best_epoch = epoch
+                epochs_without_improvement = 0
+                current_state = snapshot_model_state(model)
+                best_state = current_state
+                save_checkpoint(
+                    config.output_path,
+                    model_state=best_state,
+                    config=config,
+                    data=data,
+                    history=history,
+                    best_epoch=best_epoch,
+                    best_validation_loss=best_validation_loss,
+                )
+            else:
+                epochs_without_improvement += 1
+
+            if config.save_epoch_checkpoints:
+                if current_state is None:
+                    current_state = snapshot_model_state(model)
+                save_checkpoint(
+                    epoch_checkpoint_path(config, epoch),
+                    model_state=current_state,
+                    config=config,
+                    data=data,
+                    history=history,
+                    best_epoch=best_epoch,
+                    best_validation_loss=best_validation_loss,
+                )
+            save_training_artifacts(
+                config,
                 history=history,
                 best_epoch=best_epoch,
                 best_validation_loss=best_validation_loss,
             )
-        else:
-            epochs_without_improvement += 1
+
             if epochs_without_improvement >= config.early_stopping_patience:
                 LOGGER.info("Early stopping after epoch %s; best epoch was %s", epoch, best_epoch)
                 break
+    except KeyboardInterrupt:
+        LOGGER.warning("Interrupted during epoch %s; saving latest model state and training artifacts", current_epoch)
+        interrupted_state = snapshot_model_state(model)
+        save_checkpoint(
+            interrupted_checkpoint_path(config, current_epoch),
+            model_state=interrupted_state,
+            config=config,
+            data=data,
+            history=history,
+            best_epoch=best_epoch,
+            best_validation_loss=best_validation_loss,
+        )
+        save_training_artifacts(
+            config,
+            history=history,
+            best_epoch=best_epoch,
+            best_validation_loss=best_validation_loss,
+            interrupted=True,
+        )
+        raise
 
     if best_state is None:
-        best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+        best_state = snapshot_model_state(model)
         save_checkpoint(
             config.output_path,
             model_state=best_state,
@@ -1212,10 +1439,11 @@ def train_autoencoder(config: AutoencoderConfig) -> dict[str, Any]:
 
     return {
         "output_path": str(config.output_path),
+        "epoch_checkpoint_dir": str(epoch_checkpoint_dir(config)),
         "best_epoch": best_epoch,
         "best_validation_loss": best_validation_loss,
         "feature_count": len(data.feature_columns),
-        "patch_count": len(dataset),
+        "patch_count": len(train_dataset),
     }
 
 
@@ -1236,10 +1464,22 @@ def run_epoch(
     vicreg_invariance_weight: float,
     vicreg_variance_weight: float,
     vicreg_covariance_weight: float,
-) -> float:
+) -> dict[str, float]:
     is_training = optimizer is not None
     model.train(is_training)
-    total_loss = 0.0
+    totals: dict[str, float] = {
+        "loss": 0.0,
+        "reconstruction_loss": 0.0,
+        "reconstruction_masked_loss": 0.0,
+        "reconstruction_visible_loss": 0.0,
+        "reconstruction_weighted_visible_loss": 0.0,
+        "consistency_loss": 0.0,
+        "weighted_consistency_loss": 0.0,
+        "consistency_cosine_loss": 0.0,
+        "vicreg_invariance_loss": 0.0,
+        "vicreg_variance_loss": 0.0,
+        "vicreg_covariance_loss": 0.0,
+    }
     total_batches = 0
     for (
         model_input_a,
@@ -1278,7 +1518,7 @@ def run_epoch(
                         mode="bilinear",
                         align_corners=False,
                     )
-                reconstruction_loss_a = reconstruction_loss(
+                reconstruction_components_a = reconstruction_loss_components(
                     reconstructed_a,
                     target,
                     reconstruction_mask_a,
@@ -1286,7 +1526,7 @@ def run_epoch(
                     center_loss_mask,
                     visible_weight=visible_reconstruction_weight,
                 )
-                reconstruction_loss_b = reconstruction_loss(
+                reconstruction_components_b = reconstruction_loss_components(
                     reconstructed_b,
                     target,
                     reconstruction_mask_b,
@@ -1294,7 +1534,20 @@ def run_epoch(
                     center_loss_mask,
                     visible_weight=visible_reconstruction_weight,
                 )
-                consistency_loss = latent_consistency_loss(
+                reconstruction_loss_value = 0.5 * (
+                    reconstruction_components_a["total"] + reconstruction_components_b["total"]
+                )
+                reconstruction_masked_loss = 0.5 * (
+                    reconstruction_components_a["masked"] + reconstruction_components_b["masked"]
+                )
+                reconstruction_visible_loss = 0.5 * (
+                    reconstruction_components_a["visible"] + reconstruction_components_b["visible"]
+                )
+                reconstruction_weighted_visible_loss = 0.5 * (
+                    reconstruction_components_a["weighted_visible"]
+                    + reconstruction_components_b["weighted_visible"]
+                )
+                consistency_components = latent_consistency_components(
                     model.project_latent(latent_a),
                     model.project_latent(latent_b),
                     method=consistency_loss_name,
@@ -1303,10 +1556,9 @@ def run_epoch(
                     variance_weight=vicreg_variance_weight,
                     covariance_weight=vicreg_covariance_weight,
                 )
-                loss = (
-                    0.5 * (reconstruction_loss_a + reconstruction_loss_b)
-                    + float(latent_consistency_weight) * consistency_loss
-                )
+                consistency_loss_value = consistency_components["total"]
+                weighted_consistency_loss = float(latent_consistency_weight) * consistency_loss_value
+                loss = reconstruction_loss_value + weighted_consistency_loss
         if is_training:
             if scaler is not None and scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -1323,9 +1575,99 @@ def run_epoch(
             if scheduler is not None:
                 scheduler.step()
 
-        total_loss += float(loss.detach().cpu())
+        batch_metrics = {
+            "loss": loss,
+            "reconstruction_loss": reconstruction_loss_value,
+            "reconstruction_masked_loss": reconstruction_masked_loss,
+            "reconstruction_visible_loss": reconstruction_visible_loss,
+            "reconstruction_weighted_visible_loss": reconstruction_weighted_visible_loss,
+            "consistency_loss": consistency_loss_value,
+            "weighted_consistency_loss": weighted_consistency_loss,
+            "consistency_cosine_loss": consistency_components["cosine"],
+            "vicreg_invariance_loss": consistency_components["vicreg_invariance"],
+            "vicreg_variance_loss": consistency_components["vicreg_variance"],
+            "vicreg_covariance_loss": consistency_components["vicreg_covariance"],
+        }
+        for key, value in batch_metrics.items():
+            totals[key] += float(value.detach().cpu())
         total_batches += 1
-    return total_loss / max(1, total_batches)
+    return {key: value / max(1, total_batches) for key, value in totals.items()}
+
+
+def snapshot_model_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+
+
+def epoch_checkpoint_dir(config: AutoencoderConfig) -> Path:
+    if config.epoch_checkpoint_dir is not None:
+        return Path(config.epoch_checkpoint_dir)
+    return Path(config.output_path).with_suffix("")
+
+
+def epoch_checkpoint_path(config: AutoencoderConfig, epoch: int) -> Path:
+    return epoch_checkpoint_dir(config) / f"{Path(config.output_path).stem}_epoch_{int(epoch)}.pt"
+
+
+def interrupted_checkpoint_path(config: AutoencoderConfig, epoch: int) -> Path:
+    suffix = f"_interrupted_epoch_{int(epoch)}" if epoch > 0 else "_interrupted"
+    return epoch_checkpoint_dir(config) / f"{Path(config.output_path).stem}{suffix}.pt"
+
+
+def atomic_torch_save(payload: dict[str, Any], output_path: Path) -> None:
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(f".{output_path.name}.tmp")
+    torch.save(payload, temporary_path)
+    temporary_path.replace(output_path)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f".{path.name}.tmp")
+    temporary_path.write_text(text, encoding="utf-8")
+    temporary_path.replace(path)
+
+
+def save_training_artifacts(
+    config: AutoencoderConfig,
+    *,
+    history: list[dict[str, float]],
+    best_epoch: int,
+    best_validation_loss: float,
+    interrupted: bool = False,
+) -> None:
+    run_dir = epoch_checkpoint_dir(config)
+    summary = {
+        "config": serialize_config(config),
+        "best_epoch": best_epoch,
+        "best_validation_loss": best_validation_loss,
+        "interrupted": interrupted,
+        "history": history,
+    }
+    write_text_atomic(run_dir / "training_history.json", json.dumps(summary, indent=2, sort_keys=True))
+    write_text_atomic(run_dir / "config.json", json.dumps(serialize_config(config), indent=2, sort_keys=True))
+    write_history_csv(run_dir / "training_history.csv", history)
+
+
+def write_history_csv(path: Path, history: list[dict[str, float]]) -> None:
+    if not history:
+        write_text_atomic(path, "")
+        return
+    keys = ["epoch"]
+    keys.extend(sorted(key for row in history for key in row if key != "epoch"))
+    keys = list(dict.fromkeys(keys))
+    rows: list[dict[str, Any]] = []
+    for row in history:
+        rows.append({key: row.get(key, "") for key in keys})
+
+    temporary_path = Path(path).with_name(f".{Path(path).name}.tmp")
+    temporary_path.parent.mkdir(parents=True, exist_ok=True)
+    with temporary_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary_path.replace(path)
 
 
 def save_checkpoint(
@@ -1370,6 +1712,7 @@ def save_checkpoint(
             "input_layout": "corrupted_features + known_feature_masks + observed_cell_mask",
             "mask_handling": "single-channel validity mask propagated through encoder stages",
             "mask_curriculum": "training mask_ratio and block_mask_ratio linearly ramp to targets",
+            "validation_corruption": "deterministic corruption averaged over configured draws",
             "feature_set": "grid_level_prepared_200m",
             "channel_grouping": "feature-family masks only; no radius or annulus scale groups",
             "latent_objective": config.consistency_loss,
@@ -1380,17 +1723,38 @@ def save_checkpoint(
         "best_validation_loss": best_validation_loss,
         "forbidden_feature_columns": sorted(FORBIDDEN_FEATURE_COLUMNS),
     }
-    torch.save(payload, output_path)
+    atomic_torch_save(payload, output_path)
 
 
 def load_autoencoder_checkpoint(path: str | Path, *, map_location: str | torch.device = "cpu") -> FarmGridAutoencoder:
     """Load only the autoencoder module from a saved checkpoint."""
 
-    checkpoint = torch.load(path, map_location=map_location)
+    checkpoint = load_trusted_checkpoint(path, map_location=map_location)
     model = FarmGridAutoencoder(**checkpoint["model_kwargs"])
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     return model
+
+
+def load_trusted_checkpoint(path: str | Path, *, map_location: str | torch.device) -> dict[str, Any]:
+    # Checkpoints saved by this script include NumPy metadata arrays, which are
+    # blocked by PyTorch 2.6's weights_only=True default. Only use trusted files.
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
+
+
+def load_pretrained_model_state(
+    model: FarmGridAutoencoder,
+    path: str | Path,
+    *,
+    map_location: str | torch.device,
+) -> None:
+    checkpoint = load_trusted_checkpoint(path, map_location=map_location)
+    if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
+        raise ValueError(f"Checkpoint does not contain model_state_dict: {path}")
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
 
 
 def validate_config(config: AutoencoderConfig) -> None:
@@ -1398,6 +1762,8 @@ def validate_config(config: AutoencoderConfig) -> None:
         raise FileNotFoundError(f"Training table not found: {config.training_table}")
     if not config.slovakia_table.exists():
         raise FileNotFoundError(f"Slovakia table not found: {config.slovakia_table}")
+    if config.resume_from is not None and not config.resume_from.exists():
+        raise FileNotFoundError(f"Resume checkpoint not found: {config.resume_from}")
     if config.patch_size <= 0 or config.patch_stride <= 0:
         raise ValueError("patch_size and patch_stride must be positive")
     if config.patch_stride > config.patch_size:
@@ -1410,6 +1776,8 @@ def validate_config(config: AutoencoderConfig) -> None:
         raise ValueError("block_mask_ratio must be in [0, 1)")
     if config.mask_warmup_epochs < 0:
         raise ValueError("mask_warmup_epochs must be non-negative")
+    if not 3 <= config.validation_corruption_draws <= 5:
+        raise ValueError("validation_corruption_draws must be between 3 and 5")
     if config.block_size_min <= 0 or config.block_size_max < config.block_size_min:
         raise ValueError("block_size_min/max must define a positive inclusive range")
     if not 0.0 <= config.family_mask_probability <= 1.0:
@@ -1460,6 +1828,7 @@ def config_from_args(args: argparse.Namespace) -> AutoencoderConfig:
         "mask_ratio": args.mask_ratio,
         "block_mask_ratio": args.block_mask_ratio,
         "mask_warmup_epochs": args.mask_warmup_epochs,
+        "validation_corruption_draws": args.validation_corruption_draws,
         "block_size_min": args.block_size_min,
         "block_size_max": args.block_size_max,
         "family_mask_probability": args.family_mask_probability,
@@ -1475,12 +1844,15 @@ def config_from_args(args: argparse.Namespace) -> AutoencoderConfig:
         "validation_macro_tile_size": args.validation_macro_tile_size,
         "learning_rate": args.learning_rate,
         "num_workers": args.num_workers,
+        "resume_from": args.resume_from,
+        "save_epoch_checkpoints": args.save_epoch_checkpoints,
+        "epoch_checkpoint_dir": args.epoch_checkpoint_dir,
     }
     for key, value in overrides.items():
         if value is not None:
             values[key] = value
-    for key in ("training_table", "slovakia_table", "output_path"):
-        if key in values:
+    for key in ("training_table", "slovakia_table", "output_path", "resume_from", "epoch_checkpoint_dir"):
+        if key in values and values[key] is not None:
             values[key] = Path(values[key])
     return AutoencoderConfig(**values)
 
@@ -1513,6 +1885,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mask-ratio", type=float, default=None, help="Random per-feature mask ratio.")
     parser.add_argument("--block-mask-ratio", type=float, default=None, help="Target observed-cell ratio hidden by block masks.")
     parser.add_argument("--mask-warmup-epochs", type=int, default=None, help="Epochs used to ramp training mask ratios.")
+    parser.add_argument("--validation-corruption-draws", type=int, default=None, help="Deterministic validation corruption draws to average, from 3 to 5.")
     parser.add_argument("--block-size-min", type=int, default=None)
     parser.add_argument("--block-size-max", type=int, default=None)
     parser.add_argument("--family-mask-probability", type=float, default=None)
@@ -1528,6 +1901,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--validation-macro-tile-size", type=int, default=None)
     parser.add_argument("--learning-rate", type=float, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--resume-from", type=Path, default=None, help="Checkpoint to initialize model weights from.")
+    parser.add_argument("--save-epoch-checkpoints", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--epoch-checkpoint-dir", type=Path, default=None, help="Directory for per-epoch checkpoints and training history.")
     parser.add_argument("--log-level", default="INFO")
     return parser
 
