@@ -548,7 +548,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--correlation-sample-size", type=int, default=250_000)
     parser.add_argument("--correlation-threshold", type=float, default=0.90)
-    parser.add_argument("--nearest-impute-k", type=int, default=5)
+    parser.add_argument("--nearest-impute-k", type=int, default=7)
     parser.add_argument("--keep-lau-id", action="store_true")
     return parser.parse_args()
 

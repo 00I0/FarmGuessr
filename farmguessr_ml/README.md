@@ -22,6 +22,10 @@ The current entrypoint is:
 .venv/bin/python -m farmguessr_ml.benchmark
 ```
 
+## Hardware Note
+
+All machine learning parts in this repository were run on an Apple Silicon chip with 24 GB RAM. Running on other hardware was not tested.
+
 ## Input Tables
 
 The benchmark expects the prepared ML tables created by:
@@ -33,7 +37,7 @@ The benchmark expects the prepared ML tables created by:
 Default training table:
 
 ```text
-outputs/ml_prepared/training_ml_prepared.parquet
+outputs/ml_prepared/training_ml_prepared_grid_level_200m.parquet
 ```
 
 This table contains:

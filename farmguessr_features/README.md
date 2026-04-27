@@ -30,6 +30,10 @@ pip install -r requirements.txt
 
 OSM `.osm.pbf` extraction uses GeoPandas through GDAL/pyogrio. If installation fails, install GDAL/GEOS/PROJ using your system package manager and rerun the `pip install`.
 
+## Hardware Note
+
+All machine learning parts in this repository were run on an Apple Silicon chip with 24 GB RAM. Running on other hardware was not tested.
+
 ## Running
 
 ```bash
@@ -48,12 +52,12 @@ python -m farmguessr_features.pipeline --skip-osm
 python -m farmguessr_features.pipeline --include-soils
 ```
 
-`NUMBER_OF_THREADS` defaults to `10` in `farmguessr_features/pipeline.py` and is exposed as `--number-of-threads`. Threads are used for download fan-out and per-row spatial loops; completed feature chunks are streamed to Parquet immediately to keep memory bounded.
+`NUMBER_OF_THREADS` defaults to `13` in `farmguessr_features/pipeline.py` and is exposed as `--number-of-threads`. Threads are used for download fan-out and per-row spatial loops; completed feature chunks are streamed to Parquet immediately to keep memory bounded.
 
 Outputs are written to:
 
 ```text
-outputs/farm_training_features.parquet
+outputs/training_grid_features.parquet
 outputs/slovakia_candidate_features.parquet
 outputs/feature_pipeline_metadata.json
 ```
@@ -146,3 +150,44 @@ export CLC2018_URL="https://..."
 ```
 
 No other local geographic layers are assumed; downloaded/cached files are created under `cache/`.
+
+## Farm-Level EDA (Grid-Level Table)
+
+Use the EDA utility to generate farm-level summary statistics and plots from the
+200 m grid-level training table:
+
+```bash
+python -m farmguessr_features.farm_eda \
+  --input-table outputs/grid_level/training_features_grid_level_200m.parquet \
+  --output-dir outputs/herd_grid_eda/grid_level_200m \
+  --min-size 0
+```
+
+To avoid writing files and instead show plots interactively and pretty-print
+tables to stdout use the `--no-save` flag:
+
+```bash
+python -m farmguessr_features.farm_eda --no-save --min-size 10
+```
+
+`--min-size` is a global `MIN_SIZE` filter. Any row with `herd_size < MIN_SIZE`
+is excluded from *all* printed statistics and all generated plots.
+
+You can also set `MIN_SIZE` via environment variable:
+
+```bash
+MIN_SIZE=10 python -m farmguessr_features.farm_eda
+```
+
+Main outputs include:
+
+```text
+outputs/herd_grid_eda/grid_level_200m/farm_eda_global_stats.json
+outputs/herd_grid_eda/grid_level_200m/farm_eda_by_country.csv
+outputs/herd_grid_eda/grid_level_200m/farm_eda_by_herd_type.csv
+outputs/herd_grid_eda/grid_level_200m/herd_locations_hexbin.png
+outputs/herd_grid_eda/grid_level_200m/herd_locations_scatter_sampled.png
+```
+
+The location visualizations include a density-style scatter (`hexbin`) over all
+points and a sampled point-scatter for readability on very large tables.
